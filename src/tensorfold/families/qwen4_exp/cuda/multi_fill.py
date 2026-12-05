@@ -8,17 +8,24 @@ import torch
 
 from tensorfold.cuda.logprobs import capture
 from tensorfold.cuda.streams import Stream
+from tensorfold.server.cancellation import RequestCancelled
 
 from . import image_rows
-from .decode import _gathered_fits, choose_gathered, entry_end, draft, tp_sample_rows
+from .decode import PREFILL_ROWS, _gathered_fits, choose_gathered, entry_end, draft, ngram_rows_ahead, tp_sample_rows
 from .forward import Cut, commit, compute, cut_snapshot, stage
+from . import heads
 from .mtp import mtp_compute, mtp_stage
 from .state import CAND, ENDS
 from .multi_tp import OutOfStep
 from .prompt_plan import pass_limit
+from . import env_int
 
-PASS_MIN = 512
+PASS_MIN = env_int("TF_PASS_MIN", 512, 1)            # env-tunable pass floor; 0 rows would stall prompts
+FIRST_PASS = env_int("TF_FIRST_PASS", 256, 1)  # a round's first pass beside decoding streams, before a
+#                                                                  row's time is known
 FILL_GUARD = 8
+PASS_LOG = __import__("os").environ.get("TF_PASS_LOG", "") == "1"   # prof: one synced timing line a pass
+AHEAD_ROWS = 4096                # n-gram pages asked for this many prompt rows past each pass (two idle passes)
 
 
 class PromptPasses:
@@ -26,16 +33,41 @@ class PromptPasses:
         """Prompt passes over the filling prompts, oldest first, packed to the pass's rows."""
 
         ended: list[Stream] = []
+        rw = getattr(self, "rewarm", None)
         while self.filling:
+            ended += self._drop_gone()                    # a long prompt alone stops at its next pass, not its end
+            if not self.filling:
+                break
+            if rw is not None and rw.stream is not None and self._waiting_request():
+                break                                    # TF_PIN_REWARM: a request is queued, the re-warm gives way
             ended += self._pass()
             if any(not x.done and not x.waiting for x in self.streams.values()) or self._waiting_request():
                 break
         return ended
 
+    def _drop_gone(self) -> list[Stream]:
+        """Filling prompts whose clients left end here, between two passes, with RequestCancelled (finish() frees
+        their slots). The kept points their passes reached stay kept: each holds exactly the state its prefix
+        prefills to. The other prompts' passes go on as if these had never come. One GPU only: on two ranks the
+        follower runs the leader's agreed passes, so those prompts still end after their last pass."""
+
+        if self.w.comm is not None:
+            return []
+        gone = [s for s in self.filling if s.gone]
+        for s in gone:
+            self.filling.remove(s)
+            self.fills.pop(s.sid)
+            image_rows.finish(s.st)
+            s.error, s.done = RequestCancelled("the client left during the prompt"), True
+            s.finished = time.perf_counter()
+        return gone
+
     def _pass_rows(self) -> int:
         """A round's prompt rows: its decode (a round alone) takes ``share`` of the pass's time, by the last rounds."""
 
         live = any(not s.done for s in self.streams.values())
+        if live and self.share > 0 and not self.row_s:
+            return min(self.prefill_rows, PREFILL_ROWS, FIRST_PASS)   # a short first pass times a row (whole: ~1-2 s)
         return pass_limit(self.prefill_rows, live, self.share, self.round_s, self.row_s, PASS_MIN)
 
     def _waiting_request(self) -> bool:
@@ -98,12 +130,24 @@ class PromptPasses:
             self.pass_index += 1
         t0 = time.perf_counter()
         try:
+            if PASS_LOG:
+                torch.cuda.synchronize(); t0 = time.perf_counter()
             segs = stage(self.w, self.pbuf, [(s.st, s.prompt[a:a + n]) for s, a, n in pieces])
+            self._read_ahead(pieces)
+            if PASS_LOG:
+                torch.cuda.synchronize(); t1 = time.perf_counter()
             ends, cuts = self._end_rows(pieces, segs), self._cuts(pieces, segs)
             logits = compute(self.w, segs, self.pbuf, logits=bool(ends), ends=ends, cuts=cuts)
             heads = logits[:len(ends)].clone() if ends else None
             candidates = self._prompt_candidates(len(ends))
+            if PASS_LOG:
+                torch.cuda.synchronize(); t2 = time.perf_counter()
             lasts = self._absorb(pieces, segs, cuts)
+            if PASS_LOG:
+                torch.cuda.synchronize(); t3 = time.perf_counter()
+                print(f"[tf-pass] multi rows={sum(n for _, _, n in pieces)} pieces={[(s.sid, a, n) for s, a, n in pieces]} "
+                      f"stage_ms={1e3 * (t1 - t0):.1f} compute_ms={1e3 * (t2 - t1):.1f} absorb_ms={1e3 * (t3 - t2):.1f} "
+                      f"total_ms={1e3 * (t3 - t0):.1f} cuts={len(cuts)} ends={len(ends)}", flush=True)
         except Exception as exc:                         # noqa: BLE001  (these requests fail, the others go on)
             return self._failed(pieces, exc)
         if not self.converged and pieces:
@@ -111,6 +155,18 @@ class PromptPasses:
             extra = max(0.0, time.perf_counter() - t0) / max(1, rows)
             self.row_s = extra if self.row_s is None else 0.7 * self.row_s + 0.3 * extra
         return self._joined(pieces, heads, lasts, (time.perf_counter() - t0) / len(pieces), candidates)
+
+    def _read_ahead(self, pieces) -> None:
+        """While this pass runs, ask for the n-gram table pages of each prompt's next AHEAD_ROWS rows (in the
+        background): a pass's gather then finds its rows read instead of faulting them in one by one. Residency only."""
+
+        upto = self.__dict__.setdefault("_ahead_to", {})        # sid -> the prompt row read ahead to
+        for sid in [k for k in upto if k not in {s.sid for s in self.filling}]:
+            del upto[sid]
+        for s, a, n in pieces:
+            lo, hi = max(a + n, upto.get(s.sid, 0)), min(len(s.prompt), a + n + AHEAD_ROWS)
+            if lo < hi and ngram_rows_ahead(self.w, s.prompt, lo, hi):
+                upto[s.sid] = hi
 
     @staticmethod
     def _end_rows(pieces, segs) -> list[int]:
@@ -123,6 +179,17 @@ class PromptPasses:
         """Where a drafting stream's prompt state is kept: one token before its end, which a next turn extends."""
 
         return entry_end(s.prompt) if s.draft and s.st.image_positions is None else None
+
+    def _message_start(self, s: Stream, pos: int) -> bool:
+        """A kept point that ends a shared system block (the second message's start), which eviction keeps longest
+        and resumes refresh. The last assistant start and the prompt end are the conversation's own states."""
+
+        if pos == self._keep_at(s):
+            return False
+        block_end = getattr(self.points, "block_end", None)
+        if block_end is None:                            # a points rule that marks no blocks: every point but the end
+            return True
+        return block_end(s.prompt[:pos + 1]) == pos
 
     def _point(self, s: Stream, start: int) -> int | None:
         """The next message-start or prompt-end snapshot this prompt piece can reach."""
@@ -156,7 +223,12 @@ class PromptPasses:
                   for (s, a, n), (_, a0, _) in zip(pieces, segs) if self.fills[s.sid][1] and a + 1 < len(s.prompt)]
         if absorb:                   # the MTP head absorbs each prompt's rows (its cache in position order)
             absorb = [(st, nxt, streams[:len(nxt)]) for st, nxt, streams in absorb]
-            mtp_compute(self.w, mtp_stage(self.w, self.pbuf, absorb), self.pbuf)
+            parts = heads.groups([st for st, _, _ in absorb])
+            if len(parts) > 1:       # one launch a head; a launch overwrites the pass's streams, so copy them
+                absorb = [(st, nxt, streams.clone()) for st, nxt, streams in absorb]
+            for idx in parts:
+                group = [absorb[i] for i in idx]
+                mtp_compute(self.w, mtp_stage(self.w, self.pbuf, group), self.pbuf)
             for st, nxt, _ in absorb:
                 st.set_mtp_len(st.mtp_len + len(nxt))
         for (s, a, n), (st, a0, _) in zip(pieces, segs):
@@ -191,8 +263,11 @@ class PromptPasses:
             e, mtp, _, kept = self.fills[s.sid]
             self.fills[s.sid][2] = a + n
             if kept is not None and a < kept[0]["pos"] <= a + n:
-                self._remember(list(s.prompt[:kept[0]["pos"]]), s.st, *kept)
-            self.fills[s.sid][3] = None
+                cp = getattr(self.points, "checkpoint", None)
+                self._remember(list(s.prompt[:kept[0]["pos"]]), s.st, *kept,
+                               start=self._message_start(s, kept[0]["pos"]),
+                               checkpoint=cp is not None and cp(s.prompt) == kept[0]["pos"])
+            self.fills[s.sid][3] = None                    # only the bounded cache owns a stored snapshot
             if a + n < len(s.prompt):
                 continue
             self.filling.remove(s)
@@ -216,8 +291,11 @@ class PromptPasses:
                 s.constraint.advance([first])
             head += 1
             s.context = list(s.prompt)
+            more = {"cost": self.cost} if self.cost > 0 else {}
+            if self.cost > 0 and self.timing is not None:
+                e.timing = self.timing
             s.drafts = draft(e, last, [first], st.pos + 1, min(self.depth, s.count - 1), s.sampling,
-                             self.confidence) if mtp and s.count > 1 else []
+                             self.confidence, **more) if mtp and s.count > 1 else []
             s.started = time.perf_counter()
             self.streams[s.sid] = s
             s.take([first], self._ends(s))

@@ -4,11 +4,21 @@
 void exl3x_grouped_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                         const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
                         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                        int64_t, int64_t);
+                        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void exl3x_grouped_items_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                              const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                              const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                              int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void exl3x_prompt_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                       const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t,
+                       int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+void exl3x_prompt_down_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                            const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t, int64_t,
+                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 void exl3x_dequant_cuda(const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t);
 void exl3x_group_cuda(const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t);
 void exl3x_rot_in_cuda(const at::Tensor&, int64_t, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                       at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t);
+                       at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool);
 void exl3x_gateup_epilogue_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                                 const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                 double, int64_t);
@@ -18,6 +28,13 @@ void exl3x_combine_cuda(const at::Tensor&, const at::Tensor&, at::Tensor&, int64
 void exl3x_down_combine_cuda(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, const at::Tensor&,
                              at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
+void exl3x_route_cuda(const at::Tensor&, at::Tensor&, at::Tensor&, const at::Tensor&, int64_t, const at::Tensor&,
+                      const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                      int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+void exl3x_select_group_cuda(const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                             int64_t, int64_t, int64_t, int64_t, int64_t);
+
 static void check(const at::Tensor& x, at::ScalarType t, const char* name) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == t && x.is_contiguous(), name,
                 ": expected a contiguous CUDA tensor of the right dtype");
@@ -26,7 +43,8 @@ static void check(const at::Tensor& x, at::ScalarType t, const char* name) {
 void grouped(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& TP0, const at::Tensor& TP1,
              const at::Tensor& B0, const at::Tensor& B1, const at::Tensor& uids, const at::Tensor& ucount,
              const at::Tensor& members, at::Tensor Z, int64_t mats, int64_t K, int64_t N, int64_t P, int64_t SK,
-             int64_t slots, int64_t cb, int64_t nt, int64_t warps, int64_t pf, int64_t lo, int64_t hi) {
+             int64_t slots, int64_t cb, int64_t nt, int64_t warps, int64_t pf, int64_t lo, int64_t hi, int64_t v2,
+             int64_t minb, int64_t pl2, int64_t pdl) {
     check(X0, at::kHalf, "X0");
     check(X1, at::kHalf, "X1");
     check(TP0, at::kLong, "TP0");
@@ -41,7 +59,72 @@ void grouped(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& TP0, 
     TORCH_CHECK(X0.numel() >= P * K && X1.numel() >= P * K, "X too small");
     c10::cuda::CUDAGuard guard(X0.device());
     exl3x_grouped_cuda(X0, X1, TP0, TP1, B0, B1, uids, ucount, members, Z, mats, K, N, P, SK, slots, cb, nt, warps,
-                       pf, lo, hi);
+                       pf, lo, hi, v2, minb, pl2, pdl);
+}
+
+void grouped_items(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& TP0, const at::Tensor& TP1,
+                   const at::Tensor& B0, const at::Tensor& B1, const at::Tensor& items, const at::Tensor& counts,
+                   const at::Tensor& members, at::Tensor Z, int64_t mats, int64_t K, int64_t N, int64_t P, int64_t SK,
+                   int64_t E, int64_t items_max, int64_t cb, int64_t nt, int64_t warps, int64_t pf, int64_t mtb,
+                   int64_t lo, int64_t hi) {
+    check(X0, at::kHalf, "X0");
+    check(X1, at::kHalf, "X1");
+    check(TP0, at::kLong, "TP0");
+    check(TP1, at::kLong, "TP1");
+    check(B0, at::kInt, "B0");
+    check(B1, at::kInt, "B1");
+    check(items, at::kInt, "items");
+    check(counts, at::kInt, "counts");
+    check(members, at::kInt, "members");
+    check(Z, at::kFloat, "Z");
+    TORCH_CHECK(items.numel() >= 3 * items_max, "items too small");
+    TORCH_CHECK(Z.numel() >= mats * SK * P * N, "Z too small");
+    TORCH_CHECK(X0.numel() >= P * K && X1.numel() >= P * K, "X too small");
+    c10::cuda::CUDAGuard guard(X0.device());
+    exl3x_grouped_items_cuda(X0, X1, TP0, TP1, B0, B1, items, counts, members, Z, mats, K, N, P, SK, E, items_max, cb,
+                             nt, warps, pf, mtb, lo, hi);
+}
+void prompt(const at::Tensor& X0, const at::Tensor& X1, const at::Tensor& TP0, const at::Tensor& TP1,
+            const at::Tensor& B0, const at::Tensor& B1, const at::Tensor& items, const at::Tensor& counts,
+            const at::Tensor& members, at::Tensor Z, int64_t mats, int64_t K, int64_t N, int64_t P, int64_t E,
+            int64_t seg, int64_t wps, int64_t items_max, int64_t cb, int64_t nt, int64_t widths) {
+    check(X0, at::kHalf, "X0");
+    check(X1, at::kHalf, "X1");
+    check(TP0, at::kLong, "TP0");
+    check(TP1, at::kLong, "TP1");
+    check(B0, at::kInt, "B0");
+    check(B1, at::kInt, "B1");
+    check(items, at::kInt, "items");
+    check(counts, at::kInt, "counts");
+    check(members, at::kInt, "members");
+    check(Z, at::kFloat, "Z");
+    TORCH_CHECK(items.numel() >= 3 * items_max, "items too small");
+    TORCH_CHECK(Z.numel() >= mats * P * N, "Z too small");
+    TORCH_CHECK(X0.numel() >= P * K && X1.numel() >= P * K, "X too small");
+    TORCH_CHECK(items_max <= 65535, "too many items for one launch");
+    c10::cuda::CUDAGuard guard(X0.device());
+    exl3x_prompt_cuda(X0, X1, TP0, TP1, B0, B1, items, counts, members, Z, mats, K, N, P, E, seg, wps, items_max, cb,
+                      nt, widths);
+}
+
+void prompt_down(const at::Tensor& X, const at::Tensor& TP, const at::Tensor& B, const at::Tensor& svh,
+                 const at::Tensor& items, const at::Tensor& counts, const at::Tensor& members, at::Tensor Y, int64_t K,
+                 int64_t N, int64_t P, int64_t E, int64_t seg, int64_t wps, int64_t items_max, int64_t cb,
+                 int64_t widths) {
+    check(X, at::kHalf, "X");
+    check(TP, at::kLong, "TP");
+    check(B, at::kInt, "B");
+    check(svh, at::kHalf, "svh");
+    check(items, at::kInt, "items");
+    check(counts, at::kInt, "counts");
+    check(members, at::kInt, "members");
+    TORCH_CHECK(Y.is_cuda() && (Y.scalar_type() == at::kFloat || Y.scalar_type() == at::kBFloat16), "Y: fp32 or bf16");
+    TORCH_CHECK(Y.dim() == 2 && Y.size(1) == N && Y.stride(1) == 1 && Y.stride(0) == N && Y.size(0) >= P,
+                "Y: contiguous [>= P, N]");
+    TORCH_CHECK(items.numel() >= 3 * items_max && items_max <= 65535, "items");
+    TORCH_CHECK(X.numel() >= P * K, "X too small");
+    c10::cuda::CUDAGuard guard(X.device());
+    exl3x_prompt_down_cuda(X, TP, B, svh, items, counts, members, Y, K, N, P, E, seg, wps, items_max, cb, widths);
 }
 
 void dequant(const at::Tensor& T, at::Tensor out, int64_t k2, int64_t cb) {
@@ -70,7 +153,7 @@ void group(const at::Tensor& pick, at::Tensor uids, at::Tensor ucount, at::Tenso
 
 void rot_in(const at::Tensor& x, int64_t x_stride, const at::Tensor& pick, const at::Tensor& suh0,
             const at::Tensor& suh1, at::Tensor out0, at::Tensor out1, int64_t rows, int64_t K, int64_t slots,
-            int64_t E) {
+            int64_t E, bool wide4) {
     TORCH_CHECK(x.is_cuda() && (x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf), "x: bf16/fp16 CUDA");
     check(pick, at::kInt, "pick");
     check(suh0, at::kHalf, "suh0");
@@ -79,7 +162,7 @@ void rot_in(const at::Tensor& x, int64_t x_stride, const at::Tensor& pick, const
     check(out1, at::kHalf, "out1");
     TORCH_CHECK(K % 128 == 0, "K must be a multiple of 128");
     c10::cuda::CUDAGuard guard(x.device());
-    exl3x_rot_in_cuda(x, x_stride, pick, suh0, suh1, out0, out1, rows, K, slots, E);
+    exl3x_rot_in_cuda(x, x_stride, pick, suh0, suh1, out0, out1, rows, K, slots, E, wide4);
 }
 
 void gateup_epilogue(const at::Tensor& Z, const at::Tensor& pick, const at::Tensor& svh_g, const at::Tensor& svh_u,
@@ -129,8 +212,58 @@ void down_combine(const at::Tensor& Z, const at::Tensor& pick, const at::Tensor&
     exl3x_down_combine_cuda(Z, pick, svh_d, y, wts, out, rows, P, D, SK, slots, E);
 }
 
+// S1-ROUTE: the decode routing chain after the router in one launch (top-k + weights, grouping, rot_in; same bits)
+void route(const at::Tensor& logits, at::Tensor pick, at::Tensor wts, const at::Tensor& x, int64_t x_stride,
+           const at::Tensor& suh0, const at::Tensor& suh1, at::Tensor out0, at::Tensor out1, at::Tensor uids,
+           at::Tensor ucount, at::Tensor members, at::Tensor counter, int64_t R, int64_t K, int64_t slots, int64_t NE,
+           int64_t topk, int64_t E) {
+    check(logits, at::kFloat, "logits");
+    check(pick, at::kInt, "pick");
+    check(wts, at::kFloat, "wts");
+    TORCH_CHECK(x.is_cuda() && (x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf), "x: bf16/fp16 CUDA");
+    check(suh0, at::kHalf, "suh0");
+    check(suh1, at::kHalf, "suh1");
+    check(out0, at::kHalf, "out0");
+    check(out1, at::kHalf, "out1");
+    check(uids, at::kInt, "uids");
+    check(ucount, at::kInt, "ucount");
+    check(members, at::kInt, "members");
+    check(counter, at::kInt, "counter");
+    TORCH_CHECK(logits.dim() == 2 && logits.size(0) >= R && logits.size(1) == NE + 1, "logits: [R, NE + 1]");
+    TORCH_CHECK(pick.numel() >= R * slots && wts.numel() >= R * slots, "pick/wts too small");
+    TORCH_CHECK(uids.numel() >= std::min<int64_t>(R * slots, E), "uids too small");
+    TORCH_CHECK(members.size(0) >= uids.numel() && members.size(1) >= 1, "members too small");
+    c10::cuda::CUDAGuard guard(x.device());
+    exl3x_route_cuda(logits, pick, wts, x, x_stride, suh0, suh1, out0, out1, uids, ucount, members, counter, R, K,
+                     slots, NE, topk, E);
+}
+
+// S1-ROUTE v2: top-k + weights and the grouping in one block (rot_in stays its own launch; same bits)
+void select_group(const at::Tensor& logits, at::Tensor pick, at::Tensor wts, at::Tensor uids, at::Tensor ucount,
+                  at::Tensor members, int64_t R, int64_t slots, int64_t NE, int64_t topk, int64_t E) {
+    check(logits, at::kFloat, "logits");
+    check(pick, at::kInt, "pick");
+    check(wts, at::kFloat, "wts");
+    check(uids, at::kInt, "uids");
+    check(ucount, at::kInt, "ucount");
+    check(members, at::kInt, "members");
+    TORCH_CHECK(logits.dim() == 2 && logits.size(0) >= R && logits.size(1) == NE + 1, "logits: [R, NE + 1]");
+    TORCH_CHECK(pick.numel() >= R * slots && wts.numel() >= R * slots, "pick/wts too small");
+    TORCH_CHECK(uids.numel() >= std::min<int64_t>(R * slots, E), "uids too small");
+    TORCH_CHECK(members.size(0) >= uids.numel() && members.size(1) >= 1, "members too small");
+    c10::cuda::CUDAGuard guard(logits.device());
+    exl3x_select_group_cuda(logits, pick, wts, uids, ucount, members, R, slots, NE, topk, E);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("grouped", &grouped);
+    m.def("grouped", &grouped, "grouped EXL3 expert GEMV", py::arg("X0"), py::arg("X1"), py::arg("TP0"), py::arg("TP1"),
+          py::arg("B0"), py::arg("B1"), py::arg("uids"), py::arg("ucount"), py::arg("members"), py::arg("Z"),
+          py::arg("mats"), py::arg("K"), py::arg("N"), py::arg("P"), py::arg("SK"), py::arg("slots"), py::arg("cb"),
+          py::arg("nt"), py::arg("warps"), py::arg("pf"), py::arg("lo"), py::arg("hi"), py::arg("v2") = 0,
+          py::arg("minb") = 0, py::arg("pl2") = 0, py::arg("pdl") = 0);
+    m.def("grouped_items", &grouped_items);
+    m.def("prompt", &prompt);
+    m.def("prompt_down", &prompt_down);
     m.def("dequant", &dequant);
     m.def("group", &group);
     m.def("rot_in", &rot_in);
@@ -138,4 +271,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("down_epilogue", &down_epilogue);
     m.def("combine", &combine);
     m.def("down_combine", &down_combine);
+    m.def("route", &route);
+    m.def("select_group", &select_group);
 }

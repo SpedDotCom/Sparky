@@ -20,6 +20,16 @@ if TYPE_CHECKING:
     from tensorfold.cuda.server import App
 
 
+
+def model_entry(app, model_id: str) -> dict:
+    """One /v1/models entry; the served context window as context_length and vLLM's max_model_len when known."""
+
+    entry = {"id": model_id, "object": "model", "owned_by": "tensorfold"}
+    window = getattr(app, "effective_context_window", None)
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        entry["context_length"] = entry["max_model_len"] = window
+    return entry
+
 def usage_of(result: dict[str, Any]) -> dict[str, Any]:
     """A reply's usage as the Mac server reports it, the prompt tokens found cached included."""
 
@@ -36,6 +46,12 @@ def _error_message(exc: BaseException) -> str:
 def _log_error(exc: BaseException) -> None:
     print(f"[tensorfold] request error: {type(exc).__name__}: {exc}", flush=True)
     traceback.print_exception(exc)
+
+
+def _log_refused(rid: str, exc: BaseException) -> None:
+    """Why a request was refused; the client gets the message, and until now the log only had the status."""
+
+    print(f"[tensorfold] refused {rid}: {type(exc).__name__}: {_error_message(exc)[:300]}", flush=True)
 
 
 POLLED = ("/metrics", "/v1/metrics", "/health", "/v1/health")
@@ -89,8 +105,7 @@ def make_handler(app: App):
             if route in ("/metrics", "/v1/metrics"):
                 return metrics.send(self, app)
             if self.path.rstrip("/") in ("/v1/models", "/models"):
-                self._json(200, {"object": "list", "data": [{"id": model_id, "object": "model", "owned_by": "tensorfold"}
-                                                            for model_id in app.model_ids]})
+                self._json(200, {"object": "list", "data": [model_entry(app, model_id) for model_id in app.model_ids]})
             elif self.path.rstrip("/") in ("/health", "/v1/health"):
                 self._json(200, {"status": "ok"} if getattr(getattr(app, "auth", None), "enabled", False)
                            else health.of(app).snapshot(app))
@@ -131,15 +146,17 @@ def make_handler(app: App):
                     return self._json(400, {"error": {"message": _error_message(exc)}})
                 return self._json(200, reply)
             field = "messages" if chat else "prompt"            # the field an error's code names (OpenAI's param)
+            rid = f"chatcmpl-{uuid.uuid4().hex[:24]}" if chat else f"cmpl-{uuid.uuid4().hex[:24]}"
             try:
                 prepared = app.prepare(body, chat)
             except RequestError as exc:
+                _log_refused(rid, exc)
                 return self._json(503 if isinstance(exc, CapacityError) else 400,
                                   {"error": error_body(exc, field)})
             except Exception as exc:        # any other failure to read the request is refused too, as on MLX
                 _log_error(exc)
                 return self._json(400, {"error": {"message": _error_message(exc)}})
-            rid = f"chatcmpl-{uuid.uuid4().hex[:24]}" if chat else f"cmpl-{uuid.uuid4().hex[:24]}"
+            prepared.request_id = rid       # the server's lines for this request carry the id the client gets
             created = int(time.time())
             model = app.reply_model(body)
             stream = bool(body.get("stream"))
@@ -178,6 +195,7 @@ def make_handler(app: App):
                     self.close_connection = True
                     return
                 except RequestError as exc:
+                    _log_refused(rid, exc)
                     return self._stream_error(error_body(exc, field))
                 except Exception as exc:
                     _log_error(exc)
@@ -215,6 +233,7 @@ def make_handler(app: App):
                 self.close_connection = True
                 return
             except RequestError as exc:
+                _log_refused(rid, exc)
                 return self._json(503 if isinstance(exc, CapacityError) else 400,
                                   {"error": error_body(exc, field)})
             except Exception as exc:

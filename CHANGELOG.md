@@ -1,7 +1,103 @@
-# What's new in TensorFold
+# What's new in Sparky (CUDA fork of TensorFold)
 
-`tensorfold update` prints the sections below that are newer than the version you had. Each release's page on
-GitHub has the full notes and the measurements behind them.
+Sparky's releases, newest first. Upstream TensorFold's own history, through the 0.6.5 release this fork is based on,
+follows below.
+
+## 0.6.5+sparky.1 (Sparky, release tag v0.6.5-sparky.1, 5 Dec 2026)
+
+Initial release of Sparky: a CUDA-only fork of TensorFold 0.6.5 tuned for 1× NVIDIA DGX Spark (GB10, 128 GB unified),
+validated at `--parallel 8 --decode-share 0.25 --context 262144 --vision` with exact decoding (`drafted == serial`,
+`concurrent == solo` 16/16, 14/14 gate pass, 128K needle recall 3/3 at `>= 12 GiB` MemAvailable). Versions name the
+TensorFold base release and the Sparky revision (package `0.6.5+sparky.1`, tag `v0.6.5-sparky.1`), so
+`tensorfold update` orders releases after `0.6.5`.
+
+### Added on top of 0.6.5 (exact unless noted)
+- **Kept prompt states & per-slot lone-stream CUDA graphs (`TF_KEEP`, default 16):** resumed conversations continue
+  from kept ends and each slot retains its own lone-stream CUDA graphs (avoiding recaptures across slot handoffs).
+- **System-block checkpoint, pinned family & idle re-warm (`TF_SYS_CHECKPOINT`, `TF_PIN_BASE`, `TF_PIN_REWARM`,
+  `TF_WARM_STALE_DAYS`, `TF_WARM_STARTS`, `TF_WARM_REPLAY`):** checkpoints shared system prompts in 2048-row pieces,
+  records kept system blocks (mode `0600`) for startup replay, clusters recorded blocks sharing a long common head
+  (`>= 4096` tokens) so the checkpoint lands inside the shared prefix, frees the base slot last under memory pressure,
+  re-prefills an evicted base after `TF_PIN_REWARM_IDLE_S` (default 30 s) of idle time (yielding to incoming requests
+  between passes; fresh-session TTFT after restart `8.66 s → 1.69 s`), and ages out stale blocks unused for
+  `TF_WARM_STALE_DAYS` (default 3, `0` = off; startup replays do not count as real uses).
+- **Prefix keep policy & LRU eviction on a full pool:** a fork claims the idle slot that loses the fewest kept tokens
+  (`#315`, philip-pentatonic), and a fresh request on a full pool takes a cheap idle slot (`<= 2048` kept rows),
+  otherwise the least recently used idle slot by its newest entry (`TF_FRESH_SLACK` opts into the slack rule,
+  scottleimroth's report on `#315`). In multi-turn tool-use replay (`tests/test_flashnext_fresh_lru.py`), re-processed
+  prompt tokens drop from 377K to 173K with zero evicted follow-ups.
+- **N-gram table pin, re-pin & read-ahead (`TF_NGRAM_LOCK`, `TF_NGRAM_REPIN`, `TF_NGRAM_FIRST`, `TF_NGRAM_AHEAD`,
+  `TF_DECODE_AHEAD`):** pins a fixed GiB budget of Flash Next's host n-gram table in contiguous runs, re-pins runs
+  between requests when stream caches shrink, issues bulk first-pass `MADV_WILLNEED` at admission (`TF_NGRAM_FIRST`,
+  default on), and reads ahead for prompt and decode passes.
+- **Cancel-in-prefill (`#291`):** stops prefilling a prompt at the next chunk/pass boundary as soon as its client
+  disconnects (50 ms poll) and skips already-gone queued requests without perturbing surviving streams. Credits:
+  edurdias, plotarmordev (reports), ashhart (design).
+- **Parallel direct reads (`TF_READ_DEPTH`, default 4):** keeps multiple 64 MiB `O_DIRECT` pieces in flight when
+  loading large checkpoint tensors, and logs model load time at startup. Credit: pmeenan (design from `#458`).
+- **Batched stage gather, shared-round CUDA graphs & async host prep (`TF_STAGE_BATCH`, `TF_MULTI_GRAPHS`,
+  `TF_MULTI_HOST_AHEAD`):** one n-gram gather per layer across windows, CUDA graph replay for shared decode rounds,
+  and double-buffered pinned host staging.
+- **Expected-time draft stop & joint draft pricing (`TF_DRAFT_COST`, `TF_VERIFY_MS`, `TF_DRAFT_MS`,
+  `TF_JOINT_PRICE`):** stops drafting when marginal verify time outweighs expected accepted tokens, and jointly prices
+  draft depths across concurrent `--parallel` streams.
+- **Trained MTP draft-head support (`TF_MTP_HEAD`, `TF_MTP_HEAD_LONG`, `TF_HEAD_SWITCH_ROWS`, `TF_DRAFT_VOCAB`):**
+  loads external draft heads and optional draft vocabularies; offline training scripts live in `tools/draft_head`
+  (no head weights ship).
+- **EXL3 prompt & decode kernels:** routed-window prompt experts, two-chunk trellis ring for gate|up below 4 bits
+  (`#283`, jschmied), prompt passes converging with `--parallel`, shared expert on a side stream
+  (`TF_EXL3_PROMPT_SIDE`), tall tiles for 17–128-row windows (`#260`, BHCC2025), HC read-out fusion, QSA prompt
+  indexer, fused MoE routing (`TF_MOE_ROUTE_FUSED`), 4096-row prompt pieces (`TENSORFOLD_PREFILL_ROWS`,
+  `TF_EXL3_MOE_WINDOW`), plus opt-in `TF_EXL3_GROUPED_V2` and `TF_EXL3_PDL` (default off; keep PDL off on GB10 CUDA
+  graphs).
+- **Tunable pass sizes & profiler (`TF_FIRST_PASS`, `TF_PASS_MIN`, `TF_SOLO_ROWS`, `TF_PASS_LOG=1`):** validated at
+  start-up; `TF_PASS_LOG=1` prints per-pass `stage/compute/absorb` timing lines.
+- **Vision validated live on 1× GB10:** `--vision` verified on `262K × 8` within the end-to-end noise floor.
+- **Metrics:** TPOT histogram (`#367`, juliankang4) and request finish-reason counters (`#343`, cshintov).
+- **Opt-in HC faces from MXFP8 copies (`TF_EXL3_HC_FP8=1`, default off):** changes output bits; `drafted == serial`
+  still holds.
+
+### Upstream & Community Fixes Included
+Carried from upstream TensorFold 0.6.6 and community pull requests/issues prior to the Python engine freeze (`#286`),
+with original attribution preserved:
+- `--name-priority ID=background` (0.6.6, `#445`, philip-pentatonic).
+- Unoffered tool calls emitted under their own name when `parallel_tool_calls: false` (`#415`, Alexbob0).
+- Open-file limit raised at startup with accept-exhaustion logging (`#294`, plotarmordev).
+- Reply-emitted `<think>` tags kept out of `reasoning_content` (`#327`, jschmied).
+- Admission counts n-gram tables named `shards.N` (`#330`, anvilsong).
+- Qwen3.6 MTP head embeds drafts at embedding-table width (`#332`, BHCC2025).
+- Removed `gc.collect()` before each lone-stream graph capture (`#422`, tfolkman).
+- `tools/prefill_cold.py` rejects incomplete measurements (`#432`, YvesLaRose).
+- EXL3 vision converter reads an in-shard vision tower and BF16 (`#229`, outcastofmusic).
+- `/metrics` carries `/health`'s running tokens, cached prompt tokens, rounds and prefill time (`#407`, MiaAI-Lab).
+- `/v1/models` reports `context_length` and `max_model_len` (`#480`, nullburn; `#483`, akol1).
+- GLM-5.3-Flash: malformed per-request draft policy returns 400 (`#470`, ss-cong); stopped requests end on both ranks
+  (`#301`, MiaAI-Lab); `_take_over` decides survivors before cloning (`#421`, m-naoki-m and Bizuayeu).
+- Qwen3.8-27B and Qwen3.6: past the kept-state limit, superseded states evict first (`#190`, nood-co1).
+- Flash Next on two ranks: both ranks stop a reply when the caller disconnects (`#231`, plotarmordev).
+- `logprobs` with thinking enabled cover answer tokens (`#449`, DakotaTexas).
+
+### Stability & Hardening Fixes
+- Under `--tp 2 --parallel` with `TF_WARM_STARTS`, only rank 0 replays recorded system blocks (rank 1 follows its
+  admissions), avoiding startup deadlock.
+- Only the end of a shared system block is kept as a message-start state; assistant message starts no longer receive
+  system-block eviction protection (cutting 60K follow-up TTFT on a full 8-slot pool from 30.7–34.0 s to 15.6–16.5 s).
+- Refused admissions restore resumed system-block checkpoints as checkpoints.
+- Kept-state bookkeeping avoids copying and hashing full token lists on the decode thread (16 kept 100K-token
+  conversations: 24 ms → 1.5 ms per update), and resumed system blocks record for warm starts without rescanning
+  (1.3 ms → 0.04 ms).
+- `TF_FRESH_SLACK` is validated at startup and `TF_DRAFT_COST` rejects non-finite or negative values.
+
+### Removed from 0.6.5
+The MLX backend (lane engine, MLX drafters, SSD expert streaming, Mac serve path and flags), Metal kernels, macOS
+launchd control plane (`tensorfold service`, `tensorfold tui`), `tensorfold plan`, MLX-only families
+(DeepSeek-V4-Flash, Gemma 4, Ternary Bonsai 2), and Apple-only dependencies and docs. MLX affine checkpoints remain
+readable by the CUDA engines.
+
+### Updates
+`tensorfold update` checks `SpedDotCom/Sparky` GitHub releases, never upstream's; with none published yet, it says so.
+
+# Upstream TensorFold history (through 0.6.5)
 
 ## 0.6.5 (3 Oct 2026)
 

@@ -4,7 +4,7 @@
 void exl3_rot_in_cuda(const at::Tensor&, const at::Tensor&, at::Tensor&);
 void exl3_linear_cuda(const at::Tensor&, const at::Tensor&, int64_t, int64_t, const at::Tensor&,
                       const c10::optional<at::Tensor>&, at::Tensor&, const c10::optional<at::Tensor>&, at::Tensor&,
-                      int64_t, int64_t, int64_t, int64_t);
+                      int64_t, int64_t, int64_t, int64_t, int64_t);
 void exl3_unpack_cuda(const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t);
 
 static void check(const at::Tensor& x, at::ScalarType t, const char* name) {
@@ -32,15 +32,22 @@ void rot_in(const at::Tensor& x, const at::Tensor& suh, at::Tensor xh) {
 }
 
 // y [M, N] = (xh @ W_q) @ H * svh + bias; Z [SK, M, N] fp32 when SK > 1; counters int32 [8 * N / 128], left zero.
+// mode picks the kernel for 17-128 rows (0: linear_kernel; 6: the mid-M kernels; 7: linear_wc for 4- and 6-bit mul1,
+// else 6); 1-16 rows always take linear_kernel, and every mode gives the same bits.
 void linear(const at::Tensor& xh, const at::Tensor& T, int64_t stride_k, int64_t stride_nb, const at::Tensor& svh,
             const c10::optional<at::Tensor>& bias, at::Tensor y, const c10::optional<at::Tensor>& Z,
-            at::Tensor counters, int64_t K2, int64_t cb, int64_t SK, int64_t WK) {
+            at::Tensor counters, int64_t K2, int64_t cb, int64_t SK, int64_t WK, int64_t mode) {
     check(xh, at::kHalf, "xh");
     check_io(y, "y");
     check(svh, at::kHalf, "svh");
     check(T, at::kInt, "T");
     check(counters, at::kInt, "counters");
     const int64_t M = xh.size(0), K = xh.size(1), N = y.size(1);
+    // bits 0-3: the 17-128-row kernel (0, 6 or 7); bit 4 and bits 8..: programmatic dependent launch + its
+    // L2 prefetch steps (linear.cu masks them off before it picks the kernel)
+    const int64_t kmode = mode & 15;
+    TORCH_CHECK(mode >= 0 && (mode & ~int64_t(0xFF1F)) == 0 && (kmode == 0 || kmode == 6 || kmode == 7),
+                "mode must be 0, 6 or 7 (plus the PDL bits 16 and 256..65280)");
     TORCH_CHECK(xh.dim() == 2 && y.size(0) == M && M >= 1 && M <= 128, "xh and y must have the same 1 to 128 rows");
     TORCH_CHECK(K % 128 == 0 && N % 128 == 0, "K and N must be multiples of 128");
     TORCH_CHECK(svh.numel() == N, "svh must have N elements");
@@ -54,7 +61,7 @@ void linear(const at::Tensor& xh, const at::Tensor& T, int64_t stride_k, int64_t
         TORCH_CHECK(Z->numel() >= SK * M * N, "Z too small");
     }
     c10::cuda::CUDAGuard guard(xh.device());
-    exl3_linear_cuda(xh, T, stride_k, stride_nb, svh, bias, y, Z, counters, K2, cb, SK, WK);
+    exl3_linear_cuda(xh, T, stride_k, stride_nb, svh, bias, y, Z, counters, K2, cb, SK, WK, mode);
 }
 
 // W [K, N] fp16 = W_q, the trellis tiles decoded; tile (kt, nt) at kt * stride_k + (nt / 8) * stride_nb words.

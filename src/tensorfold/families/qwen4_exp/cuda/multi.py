@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -17,17 +18,19 @@ from tensorfold.cuda.streams import Stream, accept
 from tensorfold.engine.exact_sampling import MARGIN, choose_rows
 from tensorfold.engine.grammar import GrammarError
 
-from .decode import (PREFILL_ROWS, WARM_TAIL, Engine, _gathered_fits, choose_gathered_streams,
+from .decode import (PREFILL_ROWS, WARM_TAIL, Engine, ngram_first_rows, _gathered_fits, cost_bars, choose_gathered_streams,
                      entry_end, prefill_begin, tp_sample_rows)
-from . import attn_multi, gdn_multi, image_rows, prefixes
+from . import attn_multi, decode_ahead, gdn_multi, heads, image_rows, prefixes, rewarm
+from .draft_cost import joint_bars, joint_settings
+from .multi_graphs import RoundGraphs, bucket, fold
 from .forward import commit, compute, compute_mixed, converges, stage
 from .mtp import mtp_compute, mtp_stage
 from .state import Buffers, State
 from .multi_solo import Alone, solo
-from .multi_fill import FILL_GUARD, PASS_MIN, PromptPasses
+from .multi_fill import FILL_GUARD, FIRST_PASS, PASS_MIN, PromptPasses  # noqa: F401 (re-exported)
 from .multi_tp import Link as Link
 from .multi_tp import OutOfStep, TwoRanks
-from ..cuda import CONFIDENCE, DEPTH
+from ..cuda import CONFIDENCE, DEPTH, env_int
 
 FIRST, STEP = 256, 8192          # rows an idle slot keeps; rows a stream's caches grow by at a time
 GIB = 1024**3
@@ -47,15 +50,28 @@ def _slot(w, st: State, buf: Buffers, mbuf: Buffers, pbuf: Buffers, capacity: in
 class MultiDecoder(TwoRanks, Alone, PromptPasses):
     """Rounds over the live streams; ``slots`` streams at most, each with ``capacity`` tokens of context."""
 
+    warm_starts = None               # TF_WARM_STARTS: records kept system blocks (the engine sets it)
+    release = None                   # TF_NGRAM_LOCK: munlocks table runs for growing caches (the engine sets it)
+    released = 0
+
     def __init__(self, w, *, slots: int, capacity: int, depth: int = DEPTH, confidence: float = CONFIDENCE,
                  stop_eos: bool = True, keep: int = 8, kv_dtype: str = "bf16", prefill_rows: int = PREFILL_ROWS,
-                 share: float = SHARE, points=None, graphs: bool = True, vision=None, workspace_bytes: int = 0) -> None:
+                 share: float = SHARE, points=None, graphs: bool = True, vision=None, workspace_bytes: int = 0,
+                 cost: float = 0.0, timing=None, round_graphs: bool = False) -> None:
+        self.fresh_slack = prefixes.fresh_slack()      # TF_FRESH_SLACK: refused at start-up, not at an admission
         self.link = self.follower = None
         self.planning, self.pass_plan, self.mixed_plan = False, None, None
         self.pass_index, self.pass_width = 0, prefill_rows
         self.w, self.depth, self.confidence, self.capacity = w, depth, confidence, capacity
         self.points = points                         # a prompt's message starts to keep states at, or None
         self.vision = vision
+        self.cost, self.timing = cost, timing            # the expected-time stop (decode.cost_bars), as one stream's
+        self.joint = joint_settings(os.environ)          # TF_JOINT_PRICE=1 prices shared rounds' drafts jointly
+        if self.joint is not None and cost > 0:
+            rate = self.joint["rate"]
+            print(f"[tensorfold] joint draft pricing: on (shared rounds; aggregate rate "
+                  f"{f'{rate} tokens/ms' if rate else 'from the verify table'}, "
+                  f"{'TF_JOINT_VERIFY_MS' if self.joint['verify'] else 'the one-stream'} row costs)", flush=True)
         self.eos = tuple(w.cfg.eos) if stop_eos else ()
         rows = slots * (depth + 1)
         # a round's window and a prompt pass share each layer's expert launch: the pass's buffers hold both
@@ -70,9 +86,14 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         # slots start small and grow with their stream's context, up to the window, while the gate has room
         self.free = [State(w, min(capacity, FIRST), depth + 1, kv_dtype, limit=capacity) for _ in range(slots)]
         self.slots = list(self.free)
-        self.solo = (solo(w, self.free[0], capacity, depth, self.pbuf)
+        self.solo = (solo(w, self.free[0], capacity, depth, self.pbuf, timing)
                      if graphs and depth > 0 and self.mbuf is not None else None)
         self.solo_on = self.solo is not None
+        self.solo_rounds = self.solo_moves = 0          # graph-slot rounds and moves (tests count them)
+        # ``round_graphs``: shared rounds (any streams, nothing filling beside them) and draft steps replay CUDA graphs
+        self.rounds = (RoundGraphs(w, depth) if round_graphs and w.comm is None and torch.cuda.is_available() and
+                       all(getattr(layer.moe.experts, "capturable", True) is not False for layer in w.layers)
+                       else None)
         self.slot_bytes = sum(t.numel() * t.element_size() for t in _tensors(self.free[0]))
         self.window_bytes = self.free[0].cache_bytes(capacity)          # one stream's caches at the full window
         free = torch_live(torch, available_bytes) if torch.cuda.is_available() else None
@@ -80,6 +101,10 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         live = free
         self.memory_gate = MemoryGate(
             live() if live is not None else 1 << 62, reserve=max(2 * GIB, workspace_bytes), live=live)
+        # pinned n-gram pages a growing cache may take back (TF_NGRAM_LOCK): ``release(bytes) -> bytes`` munlocks
+        # table runs (the engine sets it); a stream never waits or ends while pinned pages could be released
+        self.release = None
+        self.released = 0
         self.streams: dict[int, Stream] = {}
         self.filling: list[Stream] = []                  # admitted, prompts still prefilling (oldest first)
         self.fills: dict[int, list] = {}                 # stream id -> [its engine, drafts?, next row, kept state]
@@ -90,6 +115,20 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         self.draft_host = w.draft_ids.cpu().numpy() if w.draft_ids is not None else None
         self.kept: list[tuple[list[int], State, dict, torch.Tensor | None]] = []   # (ids, slot, snapshot, tail)
         self.keep = keep
+        # TF_PIN_REWARM (rewarm.py; the engine sets it with TF_PIN_BASE): the evicted base prefilled again while
+        # idle; ``quiet_notes``: its block is not noted as a use; ``no_evict``: its admission evicts nothing
+        self.rewarm = None
+        self.quiet_notes = self.no_evict = False
+
+    def idle_wait(self) -> float | None:
+        """Seconds the idle scheduler waits for a request before ``idle_work`` (None: until one arrives)."""
+
+        return None if getattr(self, "rewarm", None) is None else self.rewarm.wait()
+
+    def idle_work(self) -> bool:
+        """The scheduler has been idle ``idle_wait`` seconds: re-warm the pinned base if it is missing (rewarm.check)."""
+
+        return getattr(self, "rewarm", None) is not None and rewarm.check(self)
 
     def _busy(self) -> set[int]:
         return {id(s.st) for s in [*self.streams.values(), *self.filling]}
@@ -108,6 +147,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         before = st.cache_bytes()
         grow = st.cache_bytes(size) - before
         while not self.memory_gate.fits(grow + st.layer_bytes(size)):     # a layer's old buffers stay until its copy
+            if self._release_pinned(grow + st.layer_bytes(size)):
+                continue
             if not self._evict_kept(st, protect=protect):
                 if alone:
                     limit = cuda_limit_bytes() if torch.cuda.is_available() else None
@@ -143,6 +184,33 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         solo = self.solo.st                      # while planning both are Shadows of the real slots: compare those
         return getattr(st, "source", st) is getattr(solo, "source", solo)
 
+    def planned_growth(self) -> int:
+        """What the slots' caches take from their first rows to one growth step each (TF_NGRAM_LOCK=auto leaves it)."""
+
+        st = self.free[0] if self.free else None
+        if st is None:
+            return 0
+        size = min(st.limit, STEP)
+        return len(self.free) * max(0, st.cache_bytes(size) - st.cache_bytes(min(st.limit, FIRST))) + st.layer_bytes(size)
+
+    def _release_pinned(self, extra: int) -> bool:
+        """Unpin n-gram table memory so ``extra`` cache bytes fit the host check; False when nothing was released or
+        when the gate's own room or the explicit cap (not the host) is what refuses."""
+
+        gate = self.memory_gate
+        if self.release is None or gate.held + int(extra) > gate.room - gate.reserve:
+            return False
+        limit = cuda_limit_bytes() if torch.cuda.is_available() else None
+        if limit is not None and limit - int(torch.cuda.memory_allocated()) < int(extra) + gate.reserve:
+            return False
+        short = int(extra) + gate.reserve - (gate.live() if gate.live is not None else 0)
+        freed = self.release(max(short, 1))
+        if freed > 0:
+            self.released += freed
+            print(f"[tensorfold] memory: unpinned {freed / GIB:.2f} GiB of the n-gram table for stream caches "
+                  f"({self.released / GIB:.2f} GiB so far)", flush=True)
+        return freed > 0
+
     def _shrink(self, st: State, *, release: bool = False, force: bool = False) -> None:
         """Return idle caches to the gate, retaining the graph slot unless memory or cleanup requires its release."""
 
@@ -154,9 +222,26 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
     def _evict_kept(self, keep: State, *, protect: State | None = None) -> bool:
         """Free the oldest idle kept prompt end (never ``keep``); False when none is left."""
 
+        if getattr(self, "no_evict", False):    # TF_PIN_REWARM's admission: it only uses room the gate has
+            return False
         busy = self._busy()
-        for ids, st, _, _ in self.kept:
-            if st is not keep and st is not protect and id(st) not in busy:
+        # TF_PIN_BASE: slots keeping the pinned family (prefixes.pinned) go only after every other idle slot, and the
+        # slot keeping its checkpoint (the base a fresh session resumes from) after those; without it, the oldest idle
+        # slot of any kind
+        held: dict[int, int] = {}
+        if getattr(self, "pin_base", False):
+            for k in self.kept:
+                if prefixes.pinned(self, k):
+                    held[id(k[1])] = max(held.get(id(k[1]), 1), 2 if prefixes._is_checkpoint(self, k) else 1)
+        for tier in ((0, 1, 2) if held else (None,)):
+            for ids, st, _, _ in self.kept:
+                if st is keep or st is protect or id(st) in busy or (tier is not None and held.get(id(st), 0) != tier):
+                    continue
+                if not getattr(self, "planning", False):  # rare (memory pressure): one line, so a window can see it
+                    rows = max(len(k[0]) for k in self.kept if k[1] is st)
+                    print(f"[tensorfold] memory: freed an idle kept slot ({rows} tokens"
+                          f"{', pinned ' + ('base' if tier == 2 else 'family') if tier else ''}) for a growing cache",
+                          flush=True)
                 self._drop_kept(st)
                 self._shrink(st, release=True)
                 if all(f is not st for f in self.free):
@@ -211,10 +296,14 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
 
         if self.solo is not None and any(st is self.solo.st for st in self.free):
             self.free = [st for st in self.free if st is not self.solo.st] + [self.solo.st]
-        return prefixes.slot_for(self, prompt, reuse)
+        st, resume, n = prefixes.slot_for(self, prompt, reuse)
+        if resume is None and self.solo is not None and self.w.comm is None and not self.planning:
+            st = self._fresh_slot(st)            # a fresh prompt decodes in the graph slot when it can take it
+        return st, resume, n
 
-    def _remember(self, ids: list[int], st: State, snap: dict, tail) -> None:
-        prefixes.remember(self, ids, st, snap, tail)
+    def _remember(self, ids: list[int], st: State, snap: dict, tail, start: bool = False,
+                  checkpoint: bool = False) -> None:
+        prefixes.remember(self, ids, st, snap, tail, start=start, checkpoint=checkpoint)
 
     def live(self) -> int:
         return len(self.streams) + len(self.filling)
@@ -237,8 +326,27 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         finally:
             self.solo_on = self.solo is not None
         if self.solo is not None:                    # last: the graph slot's rows are the ones requests will find
-            self.solo.graphs.warm(self.depth + 1)
-            self.solo.st.reset(self.w)               # the captures wrote its state
+            st = self.solo.st
+            # TF_SOLO_ROWS pre-sizes the graph slot so a growing conversation never resizes it (a resize
+            # drops every graph) below that many rows, and captures every context bucket up to it now, not mid-reply
+            want = env_int("TF_SOLO_ROWS", 0, 0)
+            if want > st.capacity and self.w.comm is None:
+                self._grow(st, min(want, st.limit), alone=True)
+            starts = [0]
+            if want:
+                b = 16384
+                while b <= st.capacity:              # a window ending in (b/2, b] uses bucket b (graphs._bucket)
+                    starts.append(b // 2)
+                    b *= 2
+            captured = 0
+            for pos in starts:
+                st.set_pos(pos)
+                st.set_mtp_len(pos)
+                captured += self.solo.graphs.warm(self.depth + 1)
+            st.reset(self.w)                         # the captures wrote its state
+            if want:
+                print(f"[tensorfold] lone-stream graph slot: {st.capacity} rows, {captured} graphs captured over "
+                      f"{len(starts)} context buckets", flush=True)
 
     @torch.no_grad()
     def admit(self, s: Stream, told=None) -> None:
@@ -248,6 +356,8 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         if room < 1:
             raise ValueError(f"a prompt of {len(s.prompt)} tokens leaves no room in the {self.capacity}-token context")
         s.count = max(1, min(s.count, room))
+        # TF_PIN_REWARM: another request takes a re-warm in progress out first (between passes) and arms the next
+        again = getattr(self, "rewarm", None) is not None and rewarm.before_admit(self, s)
         if any(x.waiting for x in self.streams.values()):
             raise NoRoom("streams already wait for memory; a new request waits until one finishes")
         if self.w.comm is not None and any(x is not None for x in (s.constraint, s.vision, s.probabilities)):
@@ -256,22 +366,26 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         if self.w.comm is not None:
             st, resume, s.cached = self._prepare_admission(s, told)
         else:
-            st, resume, s.cached = self._slot_for(list(s.prompt), s.draft and s.vision is None)
+            # a re-warm prefills from its first token, as the start-up replay did (nothing kept is resumed)
+            st, resume, s.cached = self._slot_for(list(s.prompt), s.draft and s.vision is None and not again)
         if self.w.comm is None:
             try:
                 if not self._grow(st, len(s.prompt) + self.depth + 2,
-                                  alone=not self.streams and not self.filling):
+                                  alone=not self.streams and not self.filling and not again):
                     raise NoRoom(f"a {len(s.prompt)}-token prompt waits for memory until a live stream finishes")
             except NoRoom:
                 if resume is None:
                     self.free.append(st)
-                else:
-                    self._remember(list(s.prompt[:s.cached]), st, resume["state"], resume["tail"])
+                else:                                # put back as it was: a checkpoint stays one (never counts
+                    ids = list(s.prompt[:s.cached])  # against keep); a start stays one through ``starts``
+                    self._remember(ids, st, resume["state"], resume["tail"],
+                                   checkpoint=tuple(ids) in (getattr(self, "checkpoints", None) or ()))
                 raise
         e = _slot(self.w, st, self.buf, self.mbuf, self.pbuf, self.capacity, self.prefill_rows)
         mtp = s.draft and self.depth > 0 and self.mbuf is not None
         try:
             begin = prefill_begin(e, s.prompt, mtp=mtp, resume=resume)
+            ngram_first_rows(self.w, st, s.prompt, begin, min(len(s.prompt), begin + self.prefill_rows))
             image_rows.begin(e, s, self.vision)
         except Exception:
             self._drop_kept(st)
@@ -303,6 +417,7 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
         else:
             ended, solo_sid = self._make_room(), None
             self.pass_plan = self.mixed_plan = None
+            ended += self._drop_gone()                    # prompts whose clients left stop before this round's pass
         live = [s for s in self.streams.values() if not s.done and not s.waiting]
         if self.filling and (not live or not self.converged):
             ended += self._fill()                      # passes alone; a prompt that ends here joins this round
@@ -333,9 +448,16 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             if self.w.comm is None:
                 self._move_to_solo(s) if s.st is not self.solo.st else self._flush(s)
             return failed + ended + self._solo_round(s)
+        times = getattr(self.rounds, "host", None)        # S1-HOST: host stretches the GPU waits for (done line)
+        if times is not None:
+            times.start()
         t0 = time.perf_counter()
         windows = [(s.st, [s.out[-1]] + list(s.drafts)) for s in live]
+        if times is not None:
+            t_stage, f_stage = time.perf_counter(), decode_ahead.faults()
         segs = stage(self.w, self.buf, windows)
+        if times is not None:
+            times.staged(time.perf_counter() - t_stage, decode_ahead.faults() - f_stage)
         # a pass shares the round's forward only where their experts share a launch; else _fill ran it between rounds
         width = self.pass_width if self.w.comm is not None else self._pass_rows()
         pieces, psegs = (self._pieces(width) if self.filling and self.converged else []), None
@@ -347,19 +469,36 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             self._note_passed(pieces)
             try:
                 psegs = stage(self.w, self.pbuf, [(s.st, s.prompt[a:a + n]) for s, a, n in pieces])
+                self._read_ahead(pieces)
                 cuts = self._cuts(pieces, psegs)
             except Exception as exc:                     # noqa: BLE001  (the pass's requests fail, the round goes on)
                 ended += self._failed(pieces, exc)
                 pieces = []
         held = [self.held.pop(s.sid, []) for s in live]
-        tables = self.buf.gdn_tables = gdn_multi.Tables(self.w, self.gdn, segs, held)
-        self.buf.attn_step = attn_multi.Step(self.w, segs, mtp=False)
+        graphed = self.rounds is not None and not pieces and all(s.st.image_positions is None for s in live)
+        if graphed:                                    # persistent tables, launches bounded by the context bucket
+            n, rows = len(segs), segs[-1][2]
+            ctx = bucket(max(st.pos + a1 - a0 for st, a0, a1 in segs))
+            # last round's kept rows folded first (multi_solo._flush's replay), so the graph's forward is idempotent
+            fold(self.w, self.gdn, [s.st for s in live], held)
+            tables = self.buf.gdn_tables = gdn_multi.Tables(self.w, self.gdn, segs, [[] for _ in live],
+                                                            out=self.rounds.gdn_out(n, rows), width=self.depth + 1)
+            self.buf.attn_step = attn_multi.Step(self.w, segs, mtp=False, out=self.rounds.attn_out(False, n, rows),
+                                                 bucket=ctx)
+        else:
+            tables = self.buf.gdn_tables = gdn_multi.Tables(self.w, self.gdn, segs, held)
+            self.buf.attn_step = attn_multi.Step(self.w, segs, mtp=False)
         try:
             if pieces:                                 # the window and the pass: each layer's experts once for both
                 pends = self._end_rows(pieces, psegs)
                 logits, heads = compute_mixed(self.w, segs, self.buf, psegs, self.pbuf, ends=pends, cuts=cuts)
                 heads = heads[:len(pends)].clone() if pends else None
                 candidates = self._prompt_candidates(len(pends))
+            elif graphed:
+                if times is not None:
+                    times.launched(("main", n, rows, tables.cur, ctx) in self.rounds.graphs)
+                logits = self.rounds.run(("main", n, rows, tables.cur, ctx),
+                                         lambda: compute(self.w, segs, self.buf))
             else:
                 logits = compute(self.w, segs, self.buf)
         finally:
@@ -399,7 +538,12 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
                     s.error = exc
             last = s.error is not None or len(s.out) + len(new) >= s.count or end in self._ends(s)
             kept.append((s, a0, rows[:len(path)], new, last))
-        self._draft_all([(s, a0, keep) for s, a0, keep, _, last in kept if s.draft and not last])
+        # D4: the next windows' n-gram pages are asked for row by row while the draft chain runs (residency only)
+        ahead = decode_ahead.rows(self.w) if self.w.comm is None else None
+        decode_ahead.start(ahead, [(s.sid, s.st, new[-1]) for s, _, _, new, last in kept
+                                   if not last and s.error is None])
+        self._draft_all([(s, a0, keep) for s, a0, keep, _, last in kept if s.draft and not last],
+                        rows=sum(1 for *_, last in kept if not last), ahead=ahead)
         for s, _, _, new, _ in kept:
             if s.error is not None:
                 s.done = True
@@ -414,49 +558,111 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             self.held.pop(s.sid, None)
         return failed + done + ended
 
-    def _draft_all(self, streams: list) -> None:
-        """Every drafting stream absorbs its kept rows and chains drafts, all streams in one step a depth."""
+    def _draft_all(self, streams: list, rows: int | None = None, ahead=None) -> None:
+        """Every drafting stream absorbs its kept rows and chains drafts, all streams in one step a depth.
+
+        ``rows``: the streams the next round verifies (each its pending row), drafting or not; with joint pricing
+        (TF_JOINT_PRICE=1) a stream's next draft is priced at that round's marginal row and aggregate rate
+        (draft_cost.JointBars), else at one stream's bars. Speed only: drafts never change the output."""
 
         for s, _, _ in streams:
             s.drafts = []
         room = {s.sid: min(self.depth, s.count - len(s.out) - len(keep)) for s, _, keep in streams}
         todo = [(s, a0, keep) for s, a0, keep in streams if room[s.sid] > 0 and self.mbuf is not None]
         if not todo:
+            if ahead is not None:
+                ahead.send()
             return
         for s, _, _ in todo:
             st = s.st
             if st.mtp_drafted:
                 st.set_mtp_len(st.mtp_len - st.mtp_drafted)
                 st.mtp_drafted = 0
-        windows = [(s.st, keep, self.buf.streams[a0:a0 + len(keep)]) for s, a0, keep in todo]
-        segs = mtp_stage(self.w, self.mbuf, windows)
-        logits = self._mtp(segs)
-        for (s, _, keep), (st, a0, a1) in zip(todo, segs):
-            st.set_mtp_len(st.mtp_len + len(keep))
-        active = [(s, a1 - 1) for s, (_, _, a1) in zip([t[0] for t in todo], segs)]
+        logits, prevs = self._mtp_windows([(s.st, keep, self.buf.streams[a0:a0 + len(keep)]) for s, a0, keep in todo])
+        if ahead is not None:
+            ahead.send()                             # rows 0, while the first MTP step runs
+        for s, _, keep in todo:
+            s.st.set_mtp_len(s.st.mtp_len + len(keep))
+        active = [(s, prev) for (s, _, _), prev in zip(todo, prevs)]
+        bars = joint = None
+        if self.cost > 0 and getattr(self, "joint", None) is not None:
+            n = max(len(streams), rows or 0)
+            joint = joint_bars(self.joint, self.cost, self.timing, n, n)
+        elif self.cost > 0:
+            bars = cost_bars(self.cost, self.depth, self.timing)
+        chain = {s.sid: 1.0 for s, _, _ in todo}
+        times = getattr(self.rounds, "host", None)
         for j in range(self.depth):
             picks = self._picks(logits, [s.st.pos + 1 + j for s, _ in active], [s.sampling for s, _ in active])
+            if times is not None:
+                times.picked()
             nxt = []
-            for (s, row), (d, p) in zip(active, picks):
-                low = self.confidence > 0 and p < self.confidence
+            for (s, prev), (d, p) in zip(active, picks):
+                chain[s.sid] *= p
+                c = chain[s.sid]
+                bar = joint.bar() if joint is not None else bars[j] if bars is not None else None
+                low = (self.confidence > 0 and p < self.confidence) or (bar is not None and c < bar)
                 if low and j > 0:
                     continue
                 s.drafts.append(d)
-                if not low and j + 1 < room[s.sid]:
-                    nxt.append((s, row, d))
+                if ahead is not None:
+                    ahead.add(s.sid, d)
+                if joint is not None:
+                    joint.take()                     # the round verifies one more row
+                after = joint.bar() if joint is not None else bars[j + 1] if bars is not None else None
+                if not low and j + 1 < room[s.sid] and not (after is not None and c < after):
+                    nxt.append((s, prev, d))
             if not nxt:
+                if ahead is not None:
+                    ahead.send()                     # the last drafts: no MTP step left to hide behind
                 return
-            windows = [(s.st, [d], self.mbuf.streams[row:row + 1]) for s, row, d in nxt]
-            segs = mtp_stage(self.w, self.mbuf, windows)
-            logits = self._mtp(segs)
+            logits, prevs = self._mtp_windows([(s.st, [d], prev) for s, prev, d in nxt])
+            if ahead is not None:
+                ahead.send()                         # this depth's drafts, while the next MTP step runs
             for s, _, _ in nxt:
                 s.st.set_mtp_len(s.st.mtp_len + 1)
                 s.st.mtp_drafted += 1
-            active = [(s, a0) for (s, _, _), (_, a0, _) in zip(nxt, segs)]
+            active = [(s, prev) for (s, _, _), prev in zip(nxt, prevs)]
+
+    def _mtp_windows(self, windows: list) -> tuple[torch.Tensor, list]:
+        """One MTP step over ``windows`` ((state, tokens, input streams), ...): each window's last-row draft logits
+        (one row a window, in order) and its output stream row, the next step's input. Streams on different
+        MTP heads (TF_HEAD_SWITCH_ROWS) take one launch a head; one head is today's single launch."""
+
+        parts = heads.groups([st for st, _, _ in windows])
+        if len(parts) == 1:
+            segs = mtp_stage(self.w, self.mbuf, windows)
+            logits = self._mtp(segs)
+            return logits, [self.mbuf.streams[a1 - 1:a1] for _, _, a1 in segs]
+        # each launch overwrites the MTP buffers: inputs and results are copied out of them
+        windows = [(st, tokens, x.clone()) for st, tokens, x in windows]
+        rows: list = [None] * len(windows)
+        prevs: list = [None] * len(windows)
+        for idx in parts:
+            segs = mtp_stage(self.w, self.mbuf, [windows[i] for i in idx])
+            out = self._mtp(segs)
+            for k, (i, (_, _, a1)) in enumerate(zip(idx, segs)):
+                rows[i] = out[k:k + 1].clone()
+                prevs[i] = self.mbuf.streams[a1 - 1:a1].clone()
+        return torch.cat(rows), prevs
 
     def _mtp(self, segs: list) -> torch.Tensor:
         """An MTP step over every drafting stream, its attention one launch a kernel for all of them."""
 
+        if self.rounds is not None and all(st.image_positions is None for st, _, _ in segs):
+            n, rows = len(segs), segs[-1][2]
+            ctx = bucket(max(st.mtp_len + a1 - a0 for st, a0, a1 in segs))
+            self.mbuf.attn_step = attn_multi.Step(self.w, segs, mtp=True, out=self.rounds.attn_out(True, n, rows),
+                                                  bucket=ctx)
+            try:
+                key = ("mtp", n, rows, ctx) + heads.launch_key(segs)
+                hit = key in self.rounds.graphs
+                got = self.rounds.run(key, lambda: mtp_compute(self.w, segs, self.mbuf))
+                if getattr(self.rounds, "host", None) is not None:
+                    self.rounds.host.mtp_launched(hit)
+                return got
+            finally:
+                self.mbuf.attn_step = None
         self.mbuf.attn_step = attn_multi.Step(self.w, segs, mtp=True)
         try:
             return mtp_compute(self.w, segs, self.mbuf)
@@ -517,12 +723,16 @@ class MultiDecoder(TwoRanks, Alone, PromptPasses):
             if not any(k[1] is s.st for k in self.kept) and all(f is not s.st for f in self.free):
                 self._shrink(s.st)
                 self.free.append(s.st)
+            if getattr(self, "rewarm", None) is not None and s is self.rewarm.stream:
+                rewarm.finished(self, s)
 
     def drop(self) -> list[Stream]:
         if self.link is not None:
             self.link.send(["drop"])
         live = [s for s in self.streams.values() if not s.done] + self.filling
         self.filling, self.fills = [], {}
+        if getattr(self, "rewarm", None) is not None and self.rewarm.stream is not None:
+            self.rewarm.stream, self.quiet_notes = None, False
         for s in live:
             self.streams.pop(s.sid, None)
             self.held.pop(s.sid, None)

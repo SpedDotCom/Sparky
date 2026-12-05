@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
 
 from tensorfold.cuda import prompt_precision
-from . import CONFIDENCE, DEPTH
+from . import CONFIDENCE, COST, DEPTH, env_int
 
 MAX_DEPTH = 15           # a verify window of at most 16 rows
 KEEP_SERIAL = 4          # prompt states the serial engine keeps (they share its attention rows)
-KEEP = 8                 # prompt states (one token before each end) a concurrent decoder keeps to resume from
+KEEP = env_int("TF_KEEP", 8, 0)   # prompt states (one token before each end) a concurrent decoder
+#  keeps to resume from; TF_KEEP (upstream #302 --checkpoint-slots) raises it for more slots
 # Reserve bounded tower workspace separately from its weights; override for measured deployments.
 VISION_WORKSPACE = 4 * 2**30
 
@@ -54,8 +56,26 @@ def build_kernels(*, exl3: bool = False, nvfp4: bool = False, solo: bool = True)
         load()
 
 
+class StopVote:
+    """A reply's callback on both ranks: True once rank 0's caller asked to stop, after the same round on both.
+
+    Only rank 0 sees the client, so without the vote a two-rank reply whose client left (or whose stop string matched)
+    went on to max_tokens on both ranks. One int crosses the link a round. GLM's stop vote in #194 (pulseandthread)."""
+
+    def __init__(self, on_tokens: Callable[[list[int]], Any], gather: Callable[[list[int]], list[list[int]]]) -> None:
+        self.on_tokens, self.gather, self.asked = on_tokens, gather, False
+
+    def __call__(self, tokens: list[int]) -> bool:
+        self.asked = bool(self.on_tokens(tokens)) or self.asked       # rank 1's callback never asks
+        return any(votes[0] for votes in self.gather([int(self.asked)]))
+
+
+
 class FlashNextEngine:
     """``eos``, ``generate`` (rank 0 or one GPU) and ``follow`` (rank 1), as ``tensorfold.cuda.server`` expects."""
+
+    cost: float = COST       # the expected-time draft stop (``__init__`` reads TF_DRAFT_COST)
+    ngram = None             # the n-gram residency hooks (``__init__`` builds them)
 
     def __init__(self, model_dir: Path, *, depth: int = DEPTH, confidence: float = CONFIDENCE,
                  draft_vocab: str | int | None = "default", max_len: int | None = None,
@@ -86,7 +106,7 @@ class FlashNextEngine:
                                               indexed_stream_geometry, indexed_weights)
 
         # TENSORFOLD_PREFILL_ROWS: prompt pieces of that many rows, admitted with the window (not the idle plan)
-        chunk = None if is_exl3(model_dir) else indexed_prefill_rows()
+        chunk = indexed_prefill_rows()
 
         if tp not in (1, 2) or rank not in range(tp):
             raise ValueError(f"rank {rank} of {tp}: Flash Next runs on one GPU or two")
@@ -94,9 +114,17 @@ class FlashNextEngine:
             raise ValueError(f"MTP drafts a round: 0 to {MAX_DEPTH}, not {depth}")
         if not 0.0 <= float(confidence) <= 1.0:
             raise ValueError(f"MTP draft confidence: a probability from 0 to 1, not {confidence}")
+        from .ngram_residency import Residency
+
+        self.ngram = Residency(os.environ)             # TF_NGRAM_ADVICE / LOCK / REFRESH, refused before the load
         torch.cuda.set_device(0)
         self.tp, self.rank, self.depth, self.confidence = tp, rank, int(depth), float(confidence)
         self.streams, self.master, self.graphs_enabled = int(streams), master, bool(graphs)
+        # the expected-time stop (decode.cost_bars, tokens per ms); TF_DRAFT_COST overrides it, 0 turns it off
+        from .draft_cost import cost_setting, timing_table
+
+        self.cost = cost_setting(COST, os.environ)
+        self.timing = timing_table(os.environ)            # TF_VERIFY_MS / TF_DRAFT_MS: the checkpoint's own table
         self.kv_dtype = check_kv(kv_dtype)
         self.comm = None
         self.vision = None                   # the image tower (``QwenCudaVision``) with --vision
@@ -109,6 +137,7 @@ class FlashNextEngine:
             self.comm = open_comm(rank, 2, master, port)
             self.comm.barrier()
         gather = (lambda values: gather_ints(torch, self.comm.all_gather, values)) if tp == 2 else None
+        self._gather = gather
         each, mtp, bits = self.depth + 1, self.depth > 0, BITS_OF[self.kv_dtype]
         # one admission for one stream or many (every slot, the shared rows and kept snapshots), before any load
         rows0 = chunk or PREFILL_ROWS
@@ -127,7 +156,7 @@ class FlashNextEngine:
                                    vision_weights(indexed_weights(tp, mtp, mapped_tables=not ple_on_ssd), vision, rank),
                                    rank=rank, world=tp,
                                    gather=gather, extra_files=extra_files(model_dir) if exl3 else ())
-        self.prefill_rows, prompt_workspace = (PREFILL_ROWS, 0) if exl3 else (chunk, 0) if chunk else prompt_plan(
+        self.prefill_rows, prompt_workspace = (chunk or PREFILL_ROWS, 0) if exl3 else (chunk, 0) if chunk else prompt_plan(
             self.capacity_plan, config(model_dir), torch.cuda.get_device_capability(), world=tp, vision=vision,
             fp8=prompt_precision.fp8())
         if prompt_workspace:
@@ -162,9 +191,10 @@ class FlashNextEngine:
             raise ValueError("this checkpoint has no MTP head, which Flash Next's CUDA engine drafts with: use one "
                              "that has it, or --no-drafts for the serial reference (one token a round)")
         self.w = w
-        from tensorfold.cuda.markers import resume_points
+        from tensorfold.cuda.markers import checkpoint_rows, resume_points
 
-        self.points = resume_points(model_dir)          # a prompt's message starts to keep states at, or None
+        # a prompt's message starts (and its system-block checkpoint, TF_SYS_CHECKPOINT) to keep states at, or None
+        self.points = resume_points(model_dir, checkpoint_rows())
         if vision:
             from tensorfold.vision.qwen_cuda import QwenCudaVision
 
@@ -190,11 +220,18 @@ class FlashNextEngine:
             self.multi = MultiDecoder(w, slots=streams, capacity=self.max_len, depth=self.depth,
                                       confidence=self.confidence, keep=KEEP, points=self.points,
                                       kv_dtype=self.kv_dtype, share=share, vision=self.vision,
-                                      prefill_rows=self.prefill_rows, workspace_bytes=prompt_workspace, graphs=graphs)
+                                      prefill_rows=self.prefill_rows, workspace_bytes=prompt_workspace,
+                                      cost=self.cost, timing=self.timing,
+                                      # a lone stream replays the one-stream graphs (TF_LONE_GRAPHS=0: eager rounds)
+                                      graphs=graphs and os.environ.get("TF_LONE_GRAPHS", "1").strip() != "0",
+                                      # shared rounds replay graphs too (TF_MULTI_GRAPHS=0: eager shared rounds)
+                                      round_graphs=graphs and os.environ.get("TF_MULTI_GRAPHS", "1").strip() != "0")
             self.scheduler = Scheduler(self.multi, max_streams=streams)
         else:
             self.e = Engine(w, capacity=self.max_len, max_rows=max(8, self.depth + 1), graphs=graphs,
                             kv_dtype=self.kv_dtype, prefill_rows=self.prefill_rows)
+            if os.environ.get("TF_VERIFY_MS", "").strip() or os.environ.get("TF_DRAFT_MS", "").strip():
+                self.e.timing = self.timing               # decode.draft's cost bars read it (default: the MLX table)
         started = time.perf_counter()
         locked = False
         pinned, locks = 0, {}
@@ -212,6 +249,12 @@ class FlashNextEngine:
                 locks[id(table)] = got
                 pinned += getattr(table, "pinned_bytes", lock_bytes(table) if got else 0)
             locked = all(locks.values())
+        if not locked:                                # unlocked tables fault on demand: one page a fault, no read-around
+            for layer in w.layers:
+                table = layer.ple.table if layer.ple is not None else None
+                if hasattr(table, "random_access"):
+                    table.random_access()
+        advised = self.ngram.advise(w, ple_on_ssd)
         read_s = time.perf_counter() - started
         captured = self.e.graphs.warm(self.depth + 1) if self.e is not None and self.e.graphs is not None else 0
         started = time.perf_counter()
@@ -226,7 +269,7 @@ class FlashNextEngine:
             torch.cuda.empty_cache()
         warm_s = time.perf_counter() - started
         reread_s = 0.0
-        if prefetch and not ple_on_ssd and not locked:
+        if prefetch and not ple_on_ssd and not locked and not self.ngram.owns_startup:
             started = time.perf_counter()
             for table in tables.values():
                 if locks[id(table)]:
@@ -235,6 +278,7 @@ class FlashNextEngine:
                 if hasattr(table, "lock_runs"):
                     pinned += table.lock_runs(max(0, room - pinned))
             reread_s = time.perf_counter() - started
+        residency = self.ngram.start(w, ple_on_ssd, self.multi)
         if self.concurrent and tp == 2 and rank == 0:
             from .multi import Link
 
@@ -245,11 +289,18 @@ class FlashNextEngine:
         self.cache: list[tuple[list[int], dict]] = []    # (committed ids, what resuming from them needs)
         self.serial = None                                # the serial requests' engine, made on first use
         rule = (f"1 to {self.depth} MTP drafts a round, a chain stops before a later draft under "
-                f"{self.confidence:.0%}" if self.depth else "no drafts: the serial reference, one token a round")
+                f"{self.confidence:.0%}"
+                + (f" or under the expected-time bar at {self.cost} tokens/ms" if self.cost > 0 and not self.concurrent
+                   else "")
+                if self.depth else "no drafts: the serial reference, one token a round")
         where = (f"up to {streams} streams, each growing to {self.context_window} prompt/reply tokens while memory "
                  f"lasts ({self.multi.memory_gate.room / 2**30:.1f} GiB free for their caches, "
-                 f"{self.multi.window_bytes / 2**30:.2f} GiB for one at the full window), eager" if self.concurrent else
+                 f"{self.multi.window_bytes / 2**30:.2f} GiB for one at the full window), "
+                 f"{'a lone stream on CUDA graphs' if self.multi.solo is not None else 'eager'}"
+                 f"{', shared rounds on CUDA graphs' if self.multi.rounds is not None else ''}" if self.concurrent else
                  f"{self.context_window}-token prompt/reply window; {self.max_len}-token cache")
+        again = (f", read again after warm-up in {reread_s:.1f}s" + (f" ({pinned / 2**30:.1f} GiB of it locked)"
+                                                                     if pinned else "")) if reread_s else ""
         if ple_on_ssd:
             how = "read from SSD at each lookup"
         elif tables_read:                             # read during the load: the wait after it, then any lock
@@ -257,12 +308,64 @@ class FlashNextEngine:
                 f", locked in memory in {read_s:.1f}s" if locked else "")
         else:
             how = f"{'locked in memory' if locked else 'read'} in {read_s:.1f}s"
-        if reread_s:
-            how += f", read again after warm-up in {reread_s:.1f}s ({pinned / 2**30:.2f} GiB of pages locked)"
+        how += advised + again + residency
         kv = "" if self.kv_dtype == "bf16" else f"; {self.kv_dtype} KV cache (fp16 scale per 32 values)"
-        print(f"[tensorfold] Flash Next on CUDA: {rule}; {where}{kv}; n-gram tables {how}; {captured} "
+        loaded = w.meta.get("load_seconds")
+        weights = f"weights loaded in {loaded:.1f}s; " if isinstance(loaded, (int, float)) else ""
+        print(f"[tensorfold] Flash Next on CUDA: {rule}; {where}{kv}; {weights}n-gram tables {how}; {captured} "
               f"decode graphs captured; idle prompt pieces {self.prefill_rows} rows; "
               f"prompt kernels warmed in {warm_s:.1f}s", flush=True)
+        self.warm_replay = None
+        if self.concurrent and self.depth > 0 and self.points is not None:
+            self._warm_starts(model_dir, w.cfg.vocab)
+
+    def _warm_starts(self, model_dir, vocab: int) -> None:
+        """TF_WARM_STARTS: record kept system blocks; prefill the most recent again now, before the server takes traffic."""
+
+        if self.tp == 2 and self.rank != 0:
+            # rank 1 replays rank 0's replay admissions in follow(); its own would enter the plan collectives while
+            # rank 0 waits for rank 1's link connection (a hang), or admit every block twice
+            return
+        from tensorfold.engine.exact_sampling import Sampling
+
+        from .warm_starts import WarmStarts, replay, replay_count
+
+        warm = WarmStarts.from_env(model_dir, vocab)
+        if warm is None:
+            return
+        n = replay_count()
+        self.multi.warm_starts = warm
+        # TF_PIN_BASE (default on, 0 turns it off): the most used family of system blocks (WarmStarts.family_members) is pinned
+        # (prefixes.pinned), its checkpoint falls inside the head its sessions share (WarmStarts.stable), and its base
+        # is always replayed, last
+        pin = os.environ.get("TF_PIN_BASE", "1").strip() != "0" and self.tp == 1
+        self.multi.pin_base = pin
+        shared = warm.pin_base() if pin else None
+        if pin:
+            self.points.stable = warm.stable
+        greedy = Sampling(seed=0, temperature=0.0)
+        print(f"[tensorfold] warm starts: recording system blocks (mode 0600); {min(n, len(warm.entries))} of "
+              f"{len(warm.entries)} recorded to prefill again"
+              + (f"; pinned base on (shared head {shared} tokens)" if pin else ""), flush=True)
+        # alone, before serving: a replay cut into other passes beside a live prompt could keep a different state
+        submit = lambda prompt: self.scheduler.submit(prompt, 1, greedy, True, lambda new: None)  # noqa: E731
+        # a startup replay is not a use (as TF_PIN_REWARM's is not): counted, every restart would add one to each
+        # replayed block, so a block no client sends any more would stay the most used one and the pinned base
+        self.multi.quiet_notes = True
+        try:
+            self.warm_replay = replay(warm, submit, n, pin) if pin else replay(warm, submit, n)
+        finally:
+            self.multi.quiet_notes = False
+        # TF_PIN_REWARM (on with TF_PIN_BASE, 0 turns only this off): once memory pressure evicted the base, the
+        # idle scheduler prefills it again, alone, as this replay did (rewarm.py); a request never waits behind it
+        # longer than the prompt pass in flight
+        from . import rewarm
+
+        if pin and rewarm.enabled():
+            idle = rewarm.idle_seconds()
+            self.multi.rewarm = rewarm.Rewarm(warm, greedy, idle)
+            print(f"[tensorfold] pin re-warm: on (an evicted base is prefilled again after {idle:g}s idle, when a free "
+                  f"slot fits the memory gate)", flush=True)
 
     def _same_settings(self, torch, ids) -> None:
         """Both ranks must decode with the same rule, context, draft vocabulary and KV cache, or they would fall out of step: refuse to start otherwise."""
@@ -270,7 +373,8 @@ class FlashNextEngine:
         from .kvcache import BITS_OF
 
         total = int(ids.sum()) if ids is not None else -1
-        mine = torch.tensor([self.depth, round(self.confidence * 1e6), self.max_len, self.streams,
+        cost = getattr(self, "cost", 0.0)
+        mine = torch.tensor([self.depth, round(self.confidence * 1e6), round(cost * 1e6), self.max_len, self.streams,
                              int(self.graphs_enabled),
                              len(ids) if ids is not None else -1, total, BITS_OF[self.kv_dtype],
                              self.prefill_rows, int(prompt_precision.fp8())], dtype=torch.int64, device="cuda")
@@ -279,8 +383,8 @@ class FlashNextEngine:
         both = both.view(2, -1).cpu()
         prompt_precision.same_on_ranks(int(both[0, -1]), int(both[1, -1]))
         if not torch.equal(both[0], both[1]):
-            raise RuntimeError(f"the two ranks were started with different settings (drafts, confidence, context, "
-                               f"parallel streams, graphs, draft vocabulary, KV cache, prompt rows): "
+            raise RuntimeError(f"the two ranks were started with different settings (drafts, confidence, cost, "
+                               f"context, parallel streams, graphs, draft vocabulary, KV cache, prompt rows): "
                                f"rank 0 {both[0].tolist()}, rank 1 {both[1].tolist()}")
 
     def _key(self, n: int) -> str:
@@ -378,7 +482,7 @@ class FlashNextEngine:
         return self.tp == 1
 
     def _serial(self, prompt: list[int], max_tokens: int, sampling, on_tokens, constraint=None,
-                stop_eos: bool = True, probabilities=None) -> dict[str, Any]:
+                stop_eos: bool = True, probabilities=None, cancelled=None) -> dict[str, Any]:
         """One token a round from a fresh prefill in the serial engine's own state (no drafts, no kept states)."""
 
         import torch
@@ -388,7 +492,8 @@ class FlashNextEngine:
         if self.serial is None:
             self.serial = self.e.twin()
         t0 = time.perf_counter()
-        first = prefill(self.serial, prompt, sampling, mtp=False, constraint=constraint, probabilities=probabilities)
+        first = prefill(self.serial, prompt, sampling, mtp=False, constraint=constraint, probabilities=probabilities,
+                        cancelled=cancelled)
         torch.cuda.synchronize()
         stats: dict[str, Any] = {"prefill_s": round(time.perf_counter() - t0, 4), "cached": 0, "drafts": False}
         if (on_tokens is not None and on_tokens([first])) or (stop_eos and first in self.eos) or max_tokens <= 1:
@@ -399,7 +504,7 @@ class FlashNextEngine:
         return stats
 
     def _decode(self, prompt: list[int], max_tokens: int, sampling, on_tokens, hit, constraint=None,
-                stop_eos: bool = True, probabilities=None, points=None) -> dict[str, Any]:
+                stop_eos: bool = True, probabilities=None, points=None, cancelled=None) -> dict[str, Any]:
         import torch
 
         from .decode import entry_end, mtp_decode, prefill, serial_decode
@@ -416,7 +521,7 @@ class FlashNextEngine:
         def keep(p, snap, tail):
             self._remember(list(prompt[:p]), {"state": snap, "tail": tail})
         first = prefill(self.e, prompt, sampling, resume=hit[1] if hit else None, constraint=constraint,
-                        probabilities=probabilities, keep_at=end, stops=stops, keep=keep)
+                        probabilities=probabilities, keep_at=end, stops=stops, keep=keep, cancelled=cancelled)
         # the state one token before the prompt's end, so the same prompt or a next turn resumes from it
         self._remember(list(prompt[:end]), self.e.kept)
         torch.cuda.synchronize()
@@ -426,7 +531,8 @@ class FlashNextEngine:
             return stats
         if self.depth > 0:
             res = mtp_decode(self.e, first, max_tokens, sampling, depth=self.depth, confidence=self.confidence,
-                             stop_eos=stop_eos, on_tokens=on_tokens, constraint=constraint, probabilities=probabilities)
+                             stop_eos=stop_eos, on_tokens=on_tokens, constraint=constraint, probabilities=probabilities,
+                             cost=self.cost)
             stats.update(drafted=res.drafted, accepted=res.accepted, min_rows=min(res.widths, default=0))
         else:
             res = serial_decode(self.e, first, max_tokens, sampling, stop_eos=stop_eos, on_tokens=on_tokens,
@@ -440,11 +546,16 @@ class FlashNextEngine:
         if self.scheduler is not None:
             self.scheduler.close()
             self.scheduler = None
+        if self.ngram is not None:
+            self.ngram.stop()                             # the TF_NGRAM_REPIN thread
 
     def generate(self, prompt: list[int], max_tokens: int, sampling,
                  on_tokens: Callable[[list[int]], bool | None], draft: bool = True, constraint=None,
-                 stop_eos: bool = True, background: bool = False, probabilities=None, *, vision=None) -> dict[str, Any]:
-        """``draft=False``: one token a round, no MTP drafts; ``background``: last, yielding lanes to waiting ones."""
+                 stop_eos: bool = True, background: bool = False, probabilities=None, *, vision=None,
+                 cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """``draft=False``: one token a round, no MTP drafts; ``background``: last, yielding lanes to waiting ones;
+        ``cancelled()`` (the client left) stops a waiting or prefilling prompt with RequestCancelled (one GPU; two
+        ranks prefill to the end, then stop at the first round as before)."""
 
         max_tokens = self._limit(prompt, max_tokens)
         if probabilities is not None and not self.supports_logprobs:
@@ -459,7 +570,7 @@ class FlashNextEngine:
             grammar = {} if constraint is None else {"constraint": constraint}
             return self.scheduler.submit(list(prompt), max_tokens, sampling, draft, on_tokens, stop_eos=stop_eos,
                                          **grammar, **({"background": True} if background else {}),
-                                         probabilities=probabilities,
+                                         probabilities=probabilities, cancelled=cancelled,
                                          **({"vision": vision} if vision is not None else {}))
         hit = self._resume(prompt) if draft else None
         points = None
@@ -467,12 +578,17 @@ class FlashNextEngine:
             prompt, max_tokens, sampling, draft, _, _, stop_eos, points = self._share(
                 prompt, max_tokens, sampling, draft, len(hit[0]) if hit else 0, constraint, stop_eos)
             self.served += 1
-            emit = on_tokens
-            on_tokens = lambda new: (emit(new), False)[1]       # noqa: E731  both ranks decode to the end
+            on_tokens = StopVote(on_tokens, self._gather)       # both ranks stop where rank 0's caller asks
+        stop = cancelled if self.tp == 1 else None        # rank 1 would wait in the next chunk's collectives
         if not draft:
-            return self._serial(prompt, max_tokens, sampling, on_tokens, constraint, stop_eos, probabilities=probabilities)
-        return self._decode(prompt, max_tokens, sampling, on_tokens, hit, constraint, stop_eos,
-                            probabilities=probabilities, points=points)
+            stats = self._serial(prompt, max_tokens, sampling, on_tokens, constraint, stop_eos,
+                                 probabilities=probabilities, cancelled=stop)
+        else:
+            stats = self._decode(prompt, max_tokens, sampling, on_tokens, hit, constraint, stop_eos,
+                                 probabilities=probabilities, points=points, cancelled=stop)
+        if self.ngram is not None:
+            self.ngram.after_request()                    # TF_NGRAM_REFRESH=1: evicted table pages back, on a thread
+        return stats
 
     def score_labels(self, prompt_ids, label_ids) -> tuple[list[float], float]:
         """Score the prompt's final row in a fresh state without adding a kept decision prefix."""
@@ -551,9 +667,10 @@ class FlashNextEngine:
                 if hit is None:
                     raise RuntimeError(f"rank 1 has no kept state for the {cached} tokens rank 0 resumes from")
             try:
+                vote = StopVote(lambda new: None, self._gather)  # rank 1 never asks; it stops where rank 0 does
                 if draft:
-                    self._decode(prompt, max_tokens, sampling, None, hit, constraint, stop_eos, points=points)
+                    self._decode(prompt, max_tokens, sampling, vote, hit, constraint, stop_eos, points=points)
                 else:
-                    self._serial(prompt, max_tokens, sampling, None, constraint, stop_eos)
+                    self._serial(prompt, max_tokens, sampling, vote, constraint, stop_eos)
             except ValueError as exc:                       # rank 0 raised at the same point on the same input
                 print(f"[tensorfold] request {self.served} failed on both ranks: {exc}", flush=True)

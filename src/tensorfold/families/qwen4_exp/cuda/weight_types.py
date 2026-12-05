@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -225,6 +226,7 @@ class Weights:
     draft_head: Q4 | None = None   # the MTP drafts' head over a token subset (None: the full head)
     draft_ids: torch.Tensor | None = None   # the subset's token ids (this rank's share), in draft-head row order
     x3: Any = None            # an EXL3 checkpoint's shared scratch (``exl3.Scratch``); None for the MLX checkpoint
+    mtp_heads: list | None = None   # TF_HEAD_SWITCH_ROWS: [primary, long] MTP heads; None: ``mtp`` alone
 
     @property
     def device(self) -> torch.device:
@@ -256,14 +258,22 @@ class Weights:
                 for y in x:
                     add(y)
 
-        for part in (self.embed, self.layers, self.mixer, self.head, self.mtp, self.draft_head, self.draft_ids):
+        for part in (self.embed, self.layers, self.mixer, self.head, self.mtp, self.draft_head, self.draft_ids,
+                     self.mtp_heads):
             add(part)
         return sum(seen.values()) + (self.x3.nbytes() if self.x3 is not None else 0)
 
 
 def draft_token_ids(draft_vocab: int | str | None) -> np.ndarray | None:
-    """The MTP drafts' scored ids, sorted: "default" (draft_vocab.txt), a file of ids, N (ids below N) or None (all)."""
+    """The MTP drafts' scored ids, sorted: "default" (draft_vocab.txt), a file of ids, N (ids below N) or None (all).
 
+    TF_DRAFT_VOCAB replaces "default": a file of ids (e.g. draft_vocab_freq40k.txt, a name beside draft_vocab.txt or a
+    path), or N. Drafts are verified, so the list changes speed only, never output."""
+
+    if draft_vocab == "default" and os.environ.get("TF_DRAFT_VOCAB"):
+        env = os.environ["TF_DRAFT_VOCAB"]
+        local = Path(env) if "/" in env else Path(__file__).with_name(env)
+        draft_vocab = int(env) if env.isdigit() else str(local)
     if not draft_vocab:
         return None
     if isinstance(draft_vocab, int):

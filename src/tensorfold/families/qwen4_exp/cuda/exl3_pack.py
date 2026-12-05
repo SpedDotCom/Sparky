@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import mmap
 import os
 import struct
 from pathlib import Path
@@ -10,10 +12,27 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ..host_residency import _Residency
 from tensorfold.cuda.exl3.format import is_exl3  # noqa: F401  (exl3.py and engine.py import it from here)
 
 EXTRA_FILES = ("ngram_embedding.safetensors", "mtp_hyper_connection_mixer_patch.safetensors")
-MOE_WINDOW = 1024        # most rows a routed-expert call takes (its grouping keeps every pick in 48 KB of shared memory)
+# Most rows a routed-expert call takes. The grouping kernel keeps every pick in 48 KB of shared memory (1024 rows);
+# the prompt kernel (TF_EXL3_PROMPT=prompt, the default) groups on the plan and takes a whole 2048-row prompt chunk,
+# reading each expert's weights once a chunk instead of twice. TF_EXL3_MOE_WINDOW overrides (rows never change bits).
+def _moe_window() -> int:
+    from tensorfold.cuda.exl3 import experts as _x
+
+    from tensorfold.cuda.geometry import indexed_prefill_rows
+
+    raw = os.environ.get("TF_EXL3_MOE_WINDOW", "")
+    chunk = min(4096, max(2048, indexed_prefill_rows() or 0))      # TENSORFOLD_PREFILL_ROWS: wider prompt pieces
+    w = int(raw) if raw else (chunk if _x.PROMPT == "prompt" else 1024)
+    if not 16 <= w <= 4096 or (w > 1024 and _x.PROMPT != "prompt"):
+        raise ValueError(f"TF_EXL3_MOE_WINDOW: 16..1024 rows (16..4096 with the prompt kernel), not {w}")
+    return w
+
+
+MOE_WINDOW = _moe_window()
 _DT = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I64": torch.int64, "I32": torch.int32,
        "I16": torch.int16, "U8": torch.uint8, "I8": torch.int8, "U16": torch.int16, "U32": torch.int32}
 
@@ -27,9 +46,10 @@ def extra_files(model_dir: str | Path) -> tuple[Path, ...]:
 def admission(geometry):
     """The engine's geometry plus the EXL3 path's fixed scratch: routed-expert windows and prompt rows."""
 
-    from tensorfold.cuda.geometry import PREFILL_ROWS, exl3_indexed_scratch, with_fixed
+    from tensorfold.cuda.geometry import PREFILL_ROWS, exl3_indexed_scratch, indexed_prefill_rows, with_fixed
 
-    return lambda text: with_fixed(geometry(text), exl3_indexed_scratch(text, MOE_WINDOW, PREFILL_ROWS))
+    rows = max(PREFILL_ROWS, indexed_prefill_rows() or 0)
+    return lambda text: with_fixed(geometry(text), exl3_indexed_scratch(text, MOE_WINDOW, rows))
 
 
 class Pack:
@@ -104,8 +124,29 @@ class Pack:
         return torch.from_numpy(fmt.unpack_signs(self.get(f"{prefix}.{packed}").numpy()))
 
 
-class NgramTable:
+@functools.lru_cache(maxsize=1)
+def _libc():
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    return libc
+
+
+class NgramTable(_Residency):
     """The n-gram table in ExLlamaV3's row codec (one tensor or shards), memory-mapped; reads as ``HostTable``'s."""
+
+    DENSE = ("words",)
+    PART_BYTES = 1 << 30      # TF_NGRAM_LOCK's granule: a 39 GB single-tensor table pins in 1 GiB row runs
+
+    def parts(self) -> dict:
+        """The packed rows as ~1 GiB row runs (views), so TF_NGRAM_LOCK=auto pins what its budget holds."""
+
+        runs = []
+        for arr in self.words:
+            step = max(1, self.PART_BYTES // max(1, arr.strides[0]))
+            runs += [arr[i:i + step] for i in range(0, arr.shape[0], step)]
+        return {"words": runs}
 
     def __init__(self, pk: Pack, base: str, shards: int, device) -> None:
         starts, offsets, fidx, files, words = [0], [], [], [], None
@@ -172,6 +213,26 @@ class NgramTable:
             out[sel] = self.maps[f][at[sel, None] + cols]
         return out.view(np.int16)
 
+    def willneed(self, ids: np.ndarray) -> int:
+        """Ask the kernel to read rows ``ids``' pages ahead (MADV_WILLNEED, asynchronous; ctypes drops the GIL)."""
+
+        flat = np.unique(np.asarray(ids, dtype=np.int64).reshape(-1))
+        flat = flat[(flat >= 0) & (flat < self.rows)]
+        if not flat.size:
+            return 0
+        shard = np.searchsorted(self.starts, flat, side="right") - 1
+        at = self.offsets[shard] + (flat - self.starts[shard]) * self.row_bytes
+        where, page, libc, n = self.fidx[shard], mmap.PAGESIZE, _libc(), 0
+        for f in np.unique(where):
+            sel = at[where == f]
+            pages = np.unique(np.concatenate([sel // page, (sel + self.row_bytes - 1) // page]))
+            breaks = np.nonzero(np.diff(pages) != 1)[0] + 1              # runs of consecutive pages, one call each
+            base = self.maps[f].ctypes.data
+            for run in np.split(pages, breaks):
+                libc.madvise(base + int(run[0]) * page, len(run) * page, mmap.MADV_WILLNEED)
+            n += len(pages)
+        return n
+
     def lock(self) -> bool:
         if os.name == "nt":
             from ..host_table import HostTable
@@ -193,6 +254,18 @@ class NgramTable:
     @property
     def pinned_bytes(self) -> int:
         return self._pins.nbytes
+
+    def random_access(self) -> int:
+        """An unlocked table: MADV_RANDOM on its maps, so a fault reads its own page, not a read-around window.
+
+        Lookups touch scattered rows; the default read-around pulls whole windows into the page cache that no lookup
+        reads. Ahead-of-time reads (``willneed``) are explicit and unaffected. Returns the maps advised."""
+
+        libc, n = _libc(), 0
+        for m in self.maps:
+            if m.size:
+                n += libc.madvise(m.ctypes.data, m.size, mmap.MADV_RANDOM) == 0
+        return n
 
     def prefetch(self, workers: int = 8) -> float:
         from ..host_table import HostTable

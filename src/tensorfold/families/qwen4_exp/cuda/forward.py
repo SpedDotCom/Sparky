@@ -16,9 +16,10 @@ from tensorfold.cuda.kernels import gdn as shared_gdn
 
 from . import attention as attn_mod
 from . import gdn as gdn_mod
-from . import attn_multi, bf16, gdn_io, gdn_multi, glue, nvfp4_moe, qmm
+from . import attn_multi, gdn_io, gdn_multi, glue, nvfp4_moe, qmm
 from . import image_rows
-from .hc_check import fuser as _hc_fuser
+from .hc_readout import _readout, _readout_fused, hc_block  # noqa: F401 (_readout_fused: forward._readout_fused in tests)
+from .matmul import mm as _mm
 from .state import ATT_ROWS, CAND, Buffers, State, _MoECfg
 from .weights import HC, LayerW, Weights
 
@@ -32,105 +33,12 @@ def _gather(w: Weights, b: Buffers, part: torch.Tensor, flat: torch.Tensor, R: i
     return out.view(b.world, R, d)
 
 
-def _mm(x: torch.Tensor, q: qmm.Q4, xs: torch.Tensor, out: torch.Tensor, b: Buffers, **kw) -> torch.Tensor:
-    if getattr(q, "kernel", "qmm") == "b16":      # an NVFP4 checkpoint's BF16 linear (non-experts)
-        return bf16.matmul(x, q, out=out)
-    if not isinstance(q, qmm.Q4):                 # an EXL3 pack's matrix (``exl3_mm``): prompts on its prompt path
-        return q.prefill(x, out) if b.prefill else q(x, out)
-    mm = qmm.prefill_matmul if b.prefill else qmm.matmul
-    return mm(x, q, xs, out=out, part=b.part, **kw)
-
-
 def _embed(w: Weights, ids: torch.Tensor, copies: int, out: torch.Tensor) -> torch.Tensor:
     if len(w.embed) == 1:     # an unquantized embedding: an EXL3 pack's, or an NVFP4 checkpoint's BF16 table
         from .exl3_mm import embed
 
         return embed(ids, w.embed[0], w.cfg.hidden, copies, out)
     return glue.embed(ids, *w.embed, w.cfg.hidden, copies=copies, out=out)
-
-
-def hc_block(hc: HC, b: Buffers, R: int, eps: float, streams: int, low: int, mode: int, inject_prev,
-             inject_out, h: torch.Tensor, branch=None, y=None, wts=None) -> None:
-    """Write the pending branch back into the streams h (in place), then the hyper-connection's read-out: b.mixed [R, D] (+ group sums), and its inject gates into ``inject_out``."""
-
-    if b.prefill and R > FUSED_ROWS and isinstance(hc.down, qmm.Q4):
-        fused = _hc_fuser(h.device)
-        if fused is not None:
-            fused(h[:R], b.pss[:R], hc.scale, b.normed[:R], b.xs_normed[:R], streams, eps, mode,
-                  branch=branch, inject=inject_prev, y=y, wts=wts)
-            _readout_plain(hc, b, h, R, eps, streams, low, inject_out[:R] if hc.inject else None, normed=True)
-            return
-    glue.hc_writeback(h[:R], h[:R], b.pss[:R], streams, mode, branch=branch, inject=inject_prev, y=y, wts=wts)
-    _readout(hc, b, h, R, eps, streams, low, inject_out[:R] if hc.inject else None)
-
-
-FUSED_ROWS = 16      # decode windows: the read-out in 3 kernels; wider windows (prefill) in 5, the same bits
-
-
-def _readout(hc: HC, b: Buffers, h: torch.Tensor, R: int, eps: float, streams: int, low: int, inject) -> None:
-    """normed streams -> down -> SiLU / inject -> up -> mix: b.mixed [R, D] and its group sums."""
-
-    if getattr(hc.down, "kernel", "qmm") == "b16":     # an NVFP4 checkpoint: the same steps, bf16 kernels
-        _readout_b16(hc, b, h, R, eps, streams, low, inject)
-    elif R <= FUSED_ROWS and not b.prefill and isinstance(hc.down, qmm.Q4):
-        _readout_fused(hc, b, h, R, eps, streams, low, inject)
-    else:
-        _readout_plain(hc, b, h, R, eps, streams, low, inject)
-
-
-def _readout_b16(hc: HC, b: Buffers, h: torch.Tensor, R: int, eps: float, streams: int, low: int, inject) -> None:
-    """The read-out on the bf16 kernels: norm, down, activation and inject gates, up, the mix; same bits per row."""
-
-    glue.hc_normed(h[:R], b.pss[:R], hc.scale, b.normed[:R], b.xs_normed[:R], streams, eps)
-    got = bf16.matmul(b.normed[:R], hc.down.b, out=torch.empty((R, hc.down.n), dtype=torch.float32,
-                                                               device=h.device), f32=True)
-    glue.hc_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
-    _mm(b.act[:R], hc.up, b.xs_act[:R], b.up[:R], b)
-    glue.hc_mix(b.up[:R], b.normed[:R], b.mixed[:R], b.xs_mixed[:R], streams)
-
-
-def _readout_fused(hc: HC, b: Buffers, h: torch.Tensor, R: int, eps: float, streams: int, low: int, inject) -> None:
-    """The norm inside the down projection, the mix inside the up projection."""
-
-    out = b.dn[:R] if hc.down.n == b.dn.shape[1] else b.dn_mix[:R]
-    got = qmm.hc_down(h[:R], b.pss[:R], hc.scale, b.normed[:R], hc.down, eps, streams, out=out, part=b.part)
-    if got.dim() == 3:
-        glue.hc_reduce_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
-    else:
-        glue.hc_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
-    qmm.hc_upmix(b.act[:R], b.xs_act[:R], hc.up, b.normed[:R], b.mixed[:R], b.xs_mixed[:R], streams)
-
-
-def _readout_plain(hc: HC, b: Buffers, h: torch.Tensor, R: int, eps: float, streams: int, low: int, inject,
-                   normed: bool = False) -> None:
-    """The norm, the down projection with SiLU and the inject gates, the up projection, the mix: separate kernels."""
-
-    if not normed:
-        glue.hc_normed(h[:R], b.pss[:R], hc.scale, b.normed[:R], b.xs_normed[:R], streams, eps)
-    _down_act(hc, b, R, streams, low, inject)
-    if b.prefill and R >= 512 and streams == 4 and low == 320 and isinstance(hc.up, qmm.Q4) and hc.up.n == 10240:
-        upmix = _hc_fuser(h.device, upmix=True)
-        if upmix is not None:
-            upmix(b.act[:R], hc.up, b.normed[:R], b.mixed[:R], b.xs_mixed[:R], streams)
-            return
-    _mm(b.act[:R], hc.prefill_up if b.prefill else hc.up, b.xs_act[:R], b.up[:R], b)
-    glue.hc_mix(b.up[:R], b.normed[:R], b.mixed[:R], b.xs_mixed[:R], streams)
-
-
-def _down_act(hc: HC, b: Buffers, R: int, streams: int, low: int, inject) -> None:
-    """A hyper-connection's down projection, then SiLU and the inject gates: b.act, b.xs_act (and ``inject``). With a split K the slice sum is fused into the activation kernel (the same bits as reduce, then act)."""
-
-    out = b.dn[:R] if hc.down.n == b.dn.shape[1] else b.dn_mix[:R]
-    if isinstance(hc.down, qmm.Q4):
-        got = _mm(b.normed[:R], hc.prefill_down if b.prefill else hc.down, b.xs_normed[:R], out, b, reduce=False)
-    elif b.prefill:                                   # an EXL3 pack's fp16 matrix: summed slices, any row count
-        got = hc.down(b.normed[:R], out)
-    else:
-        got = hc.down.partials(b.normed[:R])          # fp32 slices [SK, R, N] that the activation sums in order
-    if got.dim() == 3:
-        glue.hc_reduce_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
-    else:
-        glue.hc_act(got, b.act[:R], b.xs_act[:R], inject, streams, low)
 
 
 Seg = tuple[State, int, int]     # a stream's committed state and its rows [a0, a1) of the window
@@ -275,7 +183,7 @@ def ple_block(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int
     if w.x3 is not None:                              # an EXL3 pack: the rows' codec, fp16 key/value weights
         from .exl3_mm import ple_rows
 
-        emb = ple_rows(R, w.x3.ple_dev, p.table.head_bias, p.ngram.heads, p.ngram.dims, p.table.bits,
+        emb = ple_rows(R, _x3_ple(w, b).ple_dev, p.table.head_bias, p.ngram.heads, p.ngram.dims, p.table.bits,
                        w.x3.ple_emb[:R])
         _mm(emb, p.key, None, b.ple_keys[:R], b)
         _mm(emb, p.value, None, b.ple_vals[:R], b)
@@ -291,9 +199,32 @@ def ple_block(layer: LayerW, w: Weights, segs: Sequence[Seg], b: Buffers, R: int
         _mm(b.ple_emb[:R], p.value, b.xs_ple[:R], b.ple_vals[:R], b)
     glue.ple_gate(b.ple_keys[:R], b.ple_vals[:R], b.h[:R], p.norm_key, p.norm_query, b.ple_gated[:R],
                   b.ple_pss[:R], c.eps, c.streams)
+    step = None if b.prefill else getattr(b, "attn_step", None)
+    if step is not None and step.bucket is not None:     # a graph round: every stream's rows in one launch
+        glue.ple_conv_multi(b.ple_gated[:R], b.ple_pss[:R], p.norm_conv, step.tails, step.posr, step.sid, step.first,
+                            p.conv, b.h[:R], b.h[:R], b.ple_nrow[:R], c.eps, c.streams, c.ngram_size)
+        return
     for st, a0, a1 in segs:
         glue.ple_conv(b.ple_gated[a0:a1], b.ple_pss[a0:a1], p.norm_conv, st.ple_tail, p.conv, b.h[a0:a1],
                       b.h[a0:a1], b.ple_nrow[a0:a1], c.eps, c.streams, c.ngram_size)
+
+
+class _X3Ple:
+    """A buffer set's own staging for an EXL3 pack's packed n-gram rows (pinned host and device), so a decode window
+    and a prompt pass staged for one forward (compute_mixed) keep their own rows."""
+
+    def __init__(self, rows: int, words: int, device) -> None:
+        pin = torch.cuda.is_available()
+        self.ple_host = torch.zeros((rows, words), dtype=torch.int16, pin_memory=pin)
+        self.ple_dev = torch.zeros((rows, words), dtype=torch.int16, device=device)
+
+
+def _x3_ple(w: Weights, b: Buffers) -> _X3Ple:
+    got = getattr(b, "x3_ple", None)
+    if got is None:
+        heads = w.x3.ple_dev.shape[0] // max(1, w.x3.ple_emb.shape[0])
+        got = b.x3_ple = _X3Ple(b.rows * heads, w.x3.ple_dev.shape[1], w.x3.ple_dev.device)
+    return got
 
 
 def stage_ple_rows(p, b: Buffers, ids: np.ndarray, at: int = 0, got=None) -> None:
@@ -337,21 +268,59 @@ def moe_block(layer: LayerW, w: Weights, b: Buffers, R: int) -> tuple:
 def _exl3_moe(m, w: Weights, b: Buffers, R: int) -> tuple:
     """Routed and shared experts on the grouped EXL3 kernel in windows (rows are independent); prompts keep bf16 slots."""
 
-    from tensorfold.cuda.exl3.experts import routed
+    from tensorfold.cuda.exl3.experts import route, route_ok, routed
 
     from .exl3_pack import MOE_WINDOW
 
     buf = b.moe
     moe_mod.router(b.mixed[:R], m.router, buf.logits[:R])
+    if not b.prefill and route_ok(R, b.mixed, m.experts, w.x3.moe, w.cfg.top_k, w.cfg.experts):
+        # S1-ROUTE: top-k, grouping and rot_in in one launch (TF_MOE_ROUTE_FUSED; the same bits)
+        route(buf.logits[:R], b.mixed[:R], buf.pick[:R], buf.wts[:R], m.experts, w.x3.moe, R, w.cfg.top_k,
+              w.cfg.experts)
+        y = routed(b.mixed[:R], buf.pick[:R], None, m.experts, w.x3.moe, None, R, prepped=True)
+        return 2, y.view(R, buf.slots, -1), buf.wts[:R]
     moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts)
     if not b.prefill and R <= MOE_WINDOW:
         y = routed(b.mixed[:R], buf.pick[:R], None, m.experts, w.x3.moe, None, R)
         return 2, y.view(R, buf.slots, -1), buf.wts[:R]
     for r0 in range(0, R, MOE_WINDOW):
         n = min(MOE_WINDOW, R - r0)
-        y = routed(b.mixed[r0:r0 + n], buf.pick[r0:r0 + n], None, m.experts, w.x3.moe, None, n)
-        buf.y[r0:r0 + n].copy_(y.view(n, buf.slots, -1))
+        dst = buf.y[r0:r0 + n]
+        y = routed(b.mixed[r0:r0 + n], buf.pick[r0:r0 + n], None, m.experts, w.x3.moe, None, n,
+                   y_out=dst.view(n * buf.slots, -1))         # written in place (prompt kernel) or copied, same bits
+        if y.data_ptr() != dst.data_ptr():
+            dst.copy_(y.view(n, buf.slots, -1))
     return 2, buf.y[:R], buf.wts[:R]
+
+
+def _exl3_moe_mixed(m, w: Weights, b: Buffers, Rp: int, Rd: int) -> tuple:
+    """A prompt pass's rows [0, Rp) and a decode window's [Rp, Rp + Rd) of ``b`` in one routing and one expert launch a
+    window: the pass's slots in bf16 (b.moe.y), the window's in fp32, each as its own call gives them."""
+
+    from tensorfold.cuda.exl3.experts import routed
+
+    from .exl3_pack import MOE_WINDOW
+
+    buf, R, slots = b.moe, Rp + Rd, b.moe.slots
+    moe_mod.router(b.mixed[:R], m.router, buf.logits[:R])
+    moe_mod.select_rows(buf.logits[:R], buf, w.cfg.top_k, w.cfg.experts)
+    dy = w.x3.window_y(Rd, b.mixed.device)
+    for r0 in range(0, R, MOE_WINDOW):
+        n = min(MOE_WINDOW, R - r0)
+        if r0 + n <= Rp:                                 # prompt rows only: bf16 slots in place
+            dst = buf.y[r0:r0 + n]
+            y = routed(b.mixed[r0:r0 + n], buf.pick[r0:r0 + n], None, m.experts, w.x3.moe, None, n,
+                       y_out=dst.view(n * slots, -1))
+            if y.data_ptr() != dst.data_ptr():
+                dst.copy_(y.view(n, slots, -1))
+            continue
+        y = routed(b.mixed[r0:r0 + n], buf.pick[r0:r0 + n], None, m.experts, w.x3.moe, None, n).view(n, slots, -1)
+        k = max(0, Rp - r0)                              # the window's first k rows are the pass's
+        if k:
+            buf.y[r0:r0 + k].copy_(y[:k])
+        dy[r0 + k - Rp:r0 + n - Rp].copy_(y[k:])
+    return (2, buf.y[:Rp], buf.wts[:Rp]), (2, dy[:Rd], buf.wts[Rp:R])
 
 
 def _writeback(h: torch.Tensor, b: Buffers, R: int, c, pending) -> None:
@@ -442,12 +411,21 @@ def candidates(w: Weights, b: Buffers, logits: torch.Tensor, R: int, *, id_map: 
 
 
 STAGE_AHEAD = "TF_FLASH_STAGE_AHEAD"
+STAGE_BATCH = "TF_STAGE_BATCH"
 
 
 def stage_ahead() -> bool:
     """Whether ``stage`` reads the n-gram rows before its wait (TF_FLASH_STAGE_AHEAD=0: after it, as before)."""
 
     return os.environ.get(STAGE_AHEAD, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def stage_batch() -> bool:
+    """Whether an EXL3 pack's ``stage`` reads every window's n-gram rows of a layer in one gather, one host write and
+    one copy (TF_STAGE_BATCH=0: one of each per window, as before). The windows' staging rows are contiguous in
+    window order, so both write the same bytes to the same rows."""
+
+    return os.environ.get(STAGE_BATCH, "1").strip().lower() not in ("0", "off", "false", "no")
 
 
 def stage(w: Weights, b: Buffers, windows: Sequence[tuple[State, Sequence[int]]]) -> list[Seg]:
@@ -463,14 +441,20 @@ def stage(w: Weights, b: Buffers, windows: Sequence[tuple[State, Sequence[int]]]
     if R > b.rows:
         raise ValueError(f"window of {R} rows, buffers hold {b.rows}")
     lookups = []                         # (layer's PLE, row ids [rows, heads], first staging row)
+    batch = w.x3 is not None and len(windows) > 1 and stage_batch()
     for layer in w.layers:
         if layer.ple is not None:
             p = layer.ple
+            per = []
             for (st, tokens), (_, a0, _) in zip(windows, segs):
                 toks = np.asarray(tokens, dtype=np.int64)
                 ids = p.ngram.ids(st.ple_history, toks)
                 st.ple_last = (st.ple_history, toks)
-                lookups.append((p, ids, a0 * (ids.size // len(toks))))
+                per.append((p, ids, a0 * (ids.size // len(toks))))
+            if batch:                    # window k's rows start where window k-1's end: one lookup from the first row
+                lookups.append((p, np.concatenate([ids.reshape(-1) for _, ids, _ in per]), per[0][2]))
+            else:
+                lookups.extend(per)
     # the table reads before the wait, which ends once the GPU has run the previous step: their faults overlap it
     ahead = [p.table.gather(ids) for p, ids, _ in lookups] if w.x3 is None and stage_ahead() else None
     b.staged.synchronize()               # the previous step's copies out of the pinned buffers are done
@@ -480,7 +464,7 @@ def stage(w: Weights, b: Buffers, windows: Sequence[tuple[State, Sequence[int]]]
         if w.x3 is not None:
             from .exl3_pack import stage_ple
 
-            stage_ple(p.table, w.x3, ids, at=at)
+            stage_ple(p.table, _x3_ple(w, b), ids, at=at)
         else:
             stage_ple_rows(p, b, ids, at=at, got=None if ahead is None else ahead[i])
     b.staged.record()
@@ -506,9 +490,9 @@ def compute(w: Weights, segs: Sequence[Seg], b: Buffers, *, logits: bool = True,
 
 
 def converges(w: Weights) -> bool:
-    """Whether a decode window and a prompt pass can share each layer's expert launch (grouped 4-bit experts, one GPU)."""
+    """Whether a decode window and a prompt pass can share each layer's expert launch (grouped 4-bit or EXL3, one GPU)."""
 
-    return w.comm is None and getattr(w, "x3", None) is None and all(
+    return w.comm is None and all(
         getattr(getattr(getattr(layer, "moe", None), "experts", None), "kernel", "qmm") == "qmm" for layer in w.layers)
 
 
@@ -528,6 +512,10 @@ def compute_mixed(w: Weights, dsegs: Sequence[Seg], db: Buffers, psegs: Sequence
         _pre_moe(layer, w, dsegs, db, Rd, dp)
         _pre_moe(layer, w, psegs, pb, Rp, pp, cuts=cuts)
         pb.mixed[Rp:Rp + Rd].copy_(db.mixed[:Rd])
+        if getattr(w, "x3", None) is not None:          # EXL3: the window's slots stay fp32, as its own call has them
+            pm, dm = _exl3_moe_mixed(layer.moe, w, pb, Rp, Rd)
+            dp, pp = (*dm, db.inj_m), (*pm, pb.inj_m)
+            continue
         mode, y, wts = moe_block(layer, w, pb, Rp + Rd)
         dp, pp = (mode, y[Rp:], wts[Rp:], db.inj_m), (mode, y[:Rp], wts[:Rp], pb.inj_m)
     return finish(w, w.mixer, db, Rd, dp), finish(w, w.mixer, pb, Rp, pp, logits=bool(ends), ends=ends)
@@ -609,4 +597,5 @@ def cut_snapshot(w: Weights, st: State, b: Buffers, cut: Cut, mtp_len: int) -> d
         history = np.concatenate([before, tokens[:cut.row]])[-(c.ngram_size - 1):]
         shift_windows(tail[None], b.ple_nrow[None, cut.at:cut.at + cut.row], cut.row, tail.shape[1])
     return {"pos": st.pos + cut.row, "rec": cut.rec, "conv": cut.conv, "ple_tail": tail,
-            "ple_history": None if history is None else history.copy(), "mtp_len": mtp_len}
+            "ple_history": None if history is None else history.copy(), "mtp_len": mtp_len,
+            "mtp_head": getattr(st, "mtp_head", 0)}

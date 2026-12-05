@@ -29,6 +29,15 @@ class Scratch:
         self.moe: x3experts.Scratch | None = None
         self.ple_host = self.ple_dev = self.ple_emb = None
         self.prefill = x3prefill.Workspace()
+        self._window_y: torch.Tensor | None = None
+
+    def window_y(self, rows: int, device) -> torch.Tensor:
+        """fp32 slots [rows, slots, D] for a decode window that shares a prompt pass's expert launch, grown on use."""
+
+        if self._window_y is None or self._window_y.shape[0] < rows:
+            d = self.moe.y.shape[1]
+            self._window_y = torch.empty((max(rows, 64), self.slots, d), dtype=torch.float32, device=device)
+        return self._window_y
 
     def allocate(self, device, *, experts: x3experts.Exl3RoutedExperts, rows: int, ple_words: int, ple_heads: int,
                  ple_dim: int) -> None:
@@ -89,6 +98,38 @@ def _f16_mm(X, W, OUT, M, N, x_stride, o_stride, K: tl.constexpr, KS: tl.constex
 
 
 @triton.jit(do_not_specialize=["M"])
+def _f16_fused(X, W, OUT, M, N, x_stride, o_stride, K: tl.constexpr, KS: tl.constexpr, SK: tl.constexpr,
+               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    """_f16_mm's SK slices and _reduce's in-order sum in one program: slice s from zero over its K in BK steps, then
+    0 + slice 0 + slice 1 ... (the bits of the two kernels, without the fp32 slices in memory)."""
+
+    pm = tl.program_id(0)
+    pn = tl.program_id(1)
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    m_ok = rm < M
+    n_ok = rn < N
+    total = tl.zeros((BM, BN), dtype=tl.float32)
+    for ps in range(SK):
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        k0 = ps * KS
+        for kk in range(0, KS, BK):
+            x = tl.load(X + rm[:, None] * x_stride + (k0 + kk + rk)[None, :], mask=m_ok[:, None], other=0.0)
+            w = tl.load(W + rn[:, None] * K + (k0 + kk + rk)[None, :], mask=n_ok[:, None], other=0.0)
+            acc = tl.dot(x.to(tl.float16), tl.trans(w), acc)
+        total += acc
+    tl.store(OUT + rm[:, None] * o_stride + rn[None, :], total.to(OUT.dtype.element_ty),
+             mask=m_ok[:, None] & n_ok[None, :])
+
+
+# Prompt row counts (more than FUSED_MIN rows) take larger row tiles and, with K slices, _f16_fused: the same bits
+# per row (tests/cuda/test_flashnext_P.py); decode windows keep the 16-row tiles and the slices.
+FUSED_MIN = 64
+PROMPT_TILE = (64, 128, 64, 4)           # BM, BN, BK, warps
+
+
+@triton.jit(do_not_specialize=["M"])
 def _reduce(P, OUT, M, N, o_stride, SK: tl.constexpr, BLOCK: tl.constexpr):
     r = tl.program_id(0)
     c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -143,6 +184,20 @@ class F16:
     def __call__(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         if out.stride(-1) != 1:
             raise ValueError("F16: output rows must be contiguous")
+        m = x.shape[0]
+        if m > FUSED_MIN and FUSED_MIN > 0:
+            if x.stride(1) != 1 or x.shape[1] != self.k:
+                raise ValueError(f"F16: x {tuple(x.shape)} does not match K={self.k}")
+            bm, bn, bk, warps = PROMPT_TILE
+            if self.sk == 1:
+                _f16_mm[(triton.cdiv(m, bm), triton.cdiv(self.n, bn), 1)](
+                    x, self.w, out, m, self.n, x.stride(0), out.stride(0), K=self.k, KS=self.k, BM=bm, BN=bn, BK=64,
+                    F32=False, num_warps=warps, num_stages=3)
+            else:
+                _f16_fused[(triton.cdiv(m, bm), triton.cdiv(self.n, bn))](
+                    x, self.w, out, m, self.n, x.stride(0), out.stride(0), K=self.k, KS=self.k // self.sk, SK=self.sk,
+                    BM=bm, BN=bn, BK=64, num_warps=warps, num_stages=3)
+            return out
         if self.sk == 1:
             self._launch(x, out, False)
             return out
@@ -155,6 +210,43 @@ class F16:
         return out
 
     prefill = __call__
+
+
+def hc_fp8() -> bool:
+    """``TF_EXL3_HC_FP8=1``: decode reads MXFP8 copies of the pack's fp16 hyper-connection faces (half the bytes;
+    prompts keep the fp16 rows). It CHANGES NUMERICS (opt-in, off by default; SPEED-PLAN tier E gate)."""
+
+    import os
+
+    return os.environ.get("TF_EXL3_HC_FP8", "").strip() == "1"
+
+
+class F8:
+    """An fp16 face's MXFP8 copy for decode: e4m3 codes, a power-of-two scale per 32 inputs rounded up (PR #104's
+    recipe) on the lane matmul, which keeps a row's bits independent of its window (drafted == serial)."""
+
+    def __init__(self, face: "F16") -> None:
+        from tensorfold.cuda.nvfp4.linear import Mx8Linear
+
+        w = face.w.float()
+        n, k = w.shape
+        g = w.view(n, k // 32, 32)
+        top = g.abs().amax(-1)
+        e = torch.ceil(torch.log2(torch.where(top > 0, top / 448.0, torch.ones_like(top)))).clamp(-127.0, 127.0)
+        codes = (g / torch.ldexp(torch.ones_like(e), e.to(torch.int32))[..., None]).reshape(n, k)
+        self.lin = Mx8Linear.from_checkpoint(codes.to(torch.float8_e4m3fn), (e.to(torch.int32) + 127).to(torch.uint8))
+        self.n, self.k = n, k
+
+    def nbytes(self) -> int:
+        return self.lin.nbytes()
+
+    def partials(self, x: torch.Tensor) -> torch.Tensor:
+        """The down projection for the read-out's activation: [M, n] bf16 (``hc_act`` takes it as one slice)."""
+
+        return self.lin(x)
+
+    def __call__(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        return self.lin(x, out)
 
 
 @dataclass

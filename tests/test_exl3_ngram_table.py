@@ -45,3 +45,5 @@ def test_ngram_table_rejects_invalid_packed_segments(tmp_path, shape, dtype, end
     pk = SimpleNamespace(dir=tmp_path, entry={"t.trellis": ("rows", 0, end, dtype, shape)}.__getitem__)
     with pytest.raises(ValueError):
         exl3_pack.NgramTable(pk, "t.", 128, "cpu")
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Sequence
@@ -15,9 +16,11 @@ from tensorfold.cuda.sampling import comm_gather, nucleus_rows, sample_rows
 from tensorfold.engine.exact_sampling import MARGIN, Sampling, choose_rows
 
 from . import CONFIDENCE, DEPTH
+from .draft_cost import DRAFT_MS, VERIFY_MS, cost_bars, timing_table  # noqa: F401 (decode.* names)
 from .forward import Cut, commit, cut_snapshot, forward
 from . import image_rows
 from .state import CAND, Buffers, State
+from . import heads
 from .mtp import mtp_forward
 from .weights import Weights
 
@@ -263,30 +266,47 @@ def absorb(e: Engine, streams: torch.Tensor, next_tokens: Sequence[int]) -> torc
 
 
 def draft(e: Engine, streams: torch.Tensor, next_tokens: Sequence[int], position: int, count: int,
-          sampling: Sampling | None, confidence: float = 0.0) -> list[int]:
-    """Absorb kept rows and chain drafts, always retaining the first even below ``confidence``, then stopping before later drafts below it or after a low-confidence first draft."""
+          sampling: Sampling | None, confidence: float = 0.0, cost: float = 0.0, ahead=None) -> list[int]:
+    """Absorb kept rows and chain drafts, always retaining the first even below ``confidence``, then stopping before later drafts below it or after a low-confidence first draft.
+
+    ``cost`` > 0 (tokens per ms) also stops before a later draft whose chance of being reached and kept, the product
+    of the head's probabilities of drafts 1..j, is under its bar (``cost_bars``): a long chain of middling drafts
+    costs verify rows it rarely repays. The MTP step of a draft the product already fails is skipped (products only
+    fall). Speed only: drafts never change the output. ``ahead`` (decode_ahead.Rows, key 0): each draft's n-gram
+    pages are asked for once the next MTP step is launched (residency only)."""
 
     st = e.st
     logits = absorb(e, streams, next_tokens)
+    if ahead is not None:
+        ahead.send()                                     # row 0 while the absorb step runs
     drafts: list[int] = []
+    bars = cost_bars(cost, count, getattr(e, "timing", None)) if cost > 0 else None
+    chain = 1.0
     for j in range(count):
         low = False
-        if confidence > 0:
+        if confidence > 0 or bars is not None:
             d, p = e.sample_draft(logits, position + j, sampling)
-            low = p < confidence
+            chain *= p
+            low = p < confidence or (bars is not None and chain < bars[j])
             if low and j > 0:
                 break
         else:
             d = e.sample(logits[:1], [position + j], sampling, draft=True)[0]
         drafts.append(d)
-        if low:
+        if ahead is not None:
+            ahead.add(0, d)
+        if low or (bars is not None and chain < bars[j + 1]):
             break
         if j + 1 < count:
             prev = e.mbuf.streams[len(next_tokens) - 1:len(next_tokens)] if j == 0 else e.mbuf.streams[:1]
             logits = e.mtp_forward([d], prev)
+            if ahead is not None:
+                ahead.send()
             st.set_mtp_len(st.mtp_len + 1)
             st.mtp_drafted += 1
             next_tokens = [d]
+    if ahead is not None:
+        ahead.send()
     return drafts
 
 
@@ -302,11 +322,14 @@ def prefill_begin(e: Engine, prompt: Sequence[int], *, mtp: bool = True, resume:
         raise ValueError("prefill requires at least one token")
     if resume is None:
         e.reset()
+        e.st.mtp_head = heads.pick(e.w, len(prompt))      # TF_HEAD_SWITCH_ROWS (0 when off)
         return 0
     st = e.st
-    st.restore(resume["state"])
+    st.restore(resume["state"])                          # a kept end keeps its head (heads.py)
     if not 0 < st.pos < len(prompt):
         raise ValueError("a resumed prompt must extend the cached tokens")
+    if st.mtp_len == 0:                                  # no MTP cache yet: the prompt picks
+        st.mtp_head = heads.pick(e.w, len(prompt))
     if _absorbs(e, mtp) and resume.get("tail") is not None:
         mtp_forward(e.w, st, e.pbuf, [prompt[st.pos]], resume["tail"])
         st.set_mtp_len(st.mtp_len + 1)
@@ -344,27 +367,121 @@ def prefill_chunk(e: Engine, prompt: Sequence[int], start: int, *, mtp: bool = T
     return last
 
 
+NGRAM_AHEAD = os.environ.get("TF_NGRAM_AHEAD", "1") != "0"
+_AHEAD = None                     # the one read-ahead thread pool
+
+
+def _ahead_ple(w):
+    """The PLE layer whose table reads ahead (an EXL3 pack's host table), or None (TF_NGRAM_AHEAD=0, other packs)."""
+
+    if not NGRAM_AHEAD or w.x3 is None:
+        return None
+    p = next((lay.ple for lay in w.layers if lay.ple is not None), None)
+    return p if p is not None and hasattr(p.table, "willneed") else None
+
+
+def _ahead_submit(job) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    global _AHEAD
+    if _AHEAD is None:
+        _AHEAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ngram-ahead")
+    _AHEAD.submit(job)
+
+
+def ngram_ahead(e: Engine, prompt: Sequence[int], start: int) -> None:
+    """A long prompt on an EXL3 pack: ask for its later chunks' n-gram table pages now (MADV_WILLNEED, in the
+    background), so a chunk's gather finds them read while earlier chunks run. Nothing a gather returns changes."""
+
+    w = e.w
+    p = _ahead_ple(w)
+    if p is None or len(prompt) - start <= e.prefill_rows:
+        return
+    hist, toks, rows = e.st.ple_history, list(prompt), e.prefill_rows
+    n = p.ngram.n
+
+    def run() -> None:
+        for a in range(start + rows, len(toks), rows):        # the first chunk gathers now anyway
+            h = np.asarray(toks[max(0, a - (n - 1)):a], dtype=np.int64) if a - start >= n - 1 else hist
+            p.table.willneed(p.ngram.ids(h, np.asarray(toks[a:a + rows], dtype=np.int64)))
+
+    _ahead_submit(run)
+
+
+NGRAM_FIRST = __import__("os").environ.get("TF_NGRAM_FIRST", "1") != "0"
+
+
+def ngram_first_rows(w, st, prompt: Sequence[int], a: int, b: int) -> int:
+    """A prompt's FIRST pass (rows [a, b)): ask for its n-gram table pages now, in one bulk MADV_WILLNEED, before
+    the pass gathers them. The read-ahead helpers cover only later passes, so the first pass faulted its rows in one
+    by one (1.1-3.8 s of stage on a cold prompt vs 30-60 ms after). The kernel reads the
+    pages in parallel; every gather returns the same bytes. Returns the rows asked for (0: off or nothing to read)."""
+
+    p = _ahead_ple(w) if NGRAM_FIRST else None
+    if p is None or b <= a:
+        return 0
+    n = p.ngram.n
+    if a >= n - 1:
+        h = np.asarray(prompt[a - (n - 1):a], dtype=np.int64)
+    else:
+        h = st.ple_history
+    p.table.willneed(p.ngram.ids(h, np.asarray(prompt[a:b], dtype=np.int64)))
+    return b - a
+
+
+def ngram_rows_ahead(w, prompt: Sequence[int], a: int, b: int) -> bool:
+    """--parallel's prompt passes: ask for rows [a, b)'s n-gram table pages (MADV_WILLNEED, in the background) while
+    the GPU runs the pass before them; False when nothing reads ahead. ``a`` >= the n-gram history (n - 1 rows), so
+    the rows' own prompt supplies it. Only page residency changes; every gather returns the same bytes."""
+
+    p = _ahead_ple(w)
+    if p is None:
+        return False
+    n = p.ngram.n
+    if b <= a or a < n - 1:
+        return False
+    h = np.asarray(prompt[a - (n - 1):a], dtype=np.int64)
+    toks = np.asarray(prompt[a:b], dtype=np.int64)
+    _ahead_submit(lambda: p.table.willneed(p.ngram.ids(h, toks)))
+    return True
+
+
 @torch.no_grad()
 def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp: bool = True,
             resume: dict | None = None, constraint=None, probabilities=None, keep_at: int | None = None,
-            stops: Sequence[int] = (), keep=None, vision=None) -> int:
-    """Commit the prompt in chunks and sample the first token (``resume`` equals a fresh run); ``e.kept`` resumes prompt[:keep_at]."""
+            stops: Sequence[int] = (), keep=None, vision=None, cancelled=None) -> int:
+    """Commit the prompt in chunks and sample the first token (``resume`` equals a fresh run); ``e.kept`` resumes prompt[:keep_at].
+
+    ``cancelled()`` is asked before each chunk: once it holds, RequestCancelled is raised there (the chunks done stay
+    committed, and the points they kept stay valid)."""
 
     if vision is not None and (resume is not None or keep_at is not None or stops or keep is not None):
         raise ValueError("an image prompt prefills from its start and keeps no token-only snapshot")
     start, last = prefill_begin(e, prompt, mtp=mtp, resume=resume), None
     if vision is not None:
         image_rows.attach(e.st, vision, len(prompt))
+    ngram_first_rows(e.w, e.st, prompt, start, min(len(prompt), start + e.prefill_rows))
+    ngram_ahead(e, prompt, start)
     if keep_at is not None and not start <= keep_at <= len(prompt):
         raise ValueError(f"keep_at {keep_at} is outside the prefilled range [{start}, {len(prompt)}]")
     saved = e.kept = resume if keep_at == start else None
     stops = sorted({p for p in stops if start < p < len(prompt)})
     while start < len(prompt):
+        if cancelled is not None and cancelled():
+            from tensorfold.server.cancellation import RequestCancelled
+
+            raise RequestCancelled("the client left during the prompt")
         end = min(start + e.prefill_rows, next((p for p in stops if p > start), len(prompt)))
         if keep_at is not None and start < keep_at < end and end in stops:
             end = keep_at
         point = keep_at if keep_at is not None and start < keep_at <= end else end if end in stops else None
+        if PASS_LOG:
+            torch.cuda.synchronize(); t0 = time.perf_counter()
         last = prefill_chunk(e, prompt, start, mtp=mtp, keep_at=point, end=end)
+        if PASS_LOG:
+            torch.cuda.synchronize()
+            print(f"[tf-pass] solo start={start} rows={end - start} keep={point is not None} "
+                  f"total_ms={1e3 * (time.perf_counter() - t0):.1f}", flush=True)
         if point is not None:
             if point == keep_at:
                 saved = e.kept
@@ -385,6 +502,7 @@ def prefill(e: Engine, prompt: Sequence[int], sampling: Sampling | None, *, mtp:
     return first
 
 
+PASS_LOG = __import__("os").environ.get("TF_PASS_LOG", "") == "1"   # prof: one synced timing line a chunk
 WARM_TAIL = 18      # a partial chunk after a full one: neither its rows nor the MTP head's 17 divide by 16
 
 
@@ -443,7 +561,7 @@ def serial_decode(e: Engine, pending: int, count: int, sampling: Sampling | None
 @torch.no_grad()
 def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *, depth: int = DEPTH,
                confidence: float = CONFIDENCE, stop_eos: bool = False, on_tokens=None, constraint=None,
-               probabilities=None) -> DecodeResult:
+               probabilities=None, cost: float = 0.0) -> DecodeResult:
     """Verify pending and drafted tokens from the prefill state, commit rows before the first mismatched draft, and call ``on_tokens(new)`` with kept tokens after pending, stopping on True."""
 
     w, st, b = e.w, e.st, e.buf
@@ -455,7 +573,11 @@ def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *
     unabsorbed = None                                  # the last round's kept rows, not yet in the MTP cache
     torch.cuda.synchronize()
     start = time.perf_counter()
-    drafts = draft(e, e.last_streams, [pending], st.pos + 1, min(depth, count - len(out)), sampling, confidence)
+    # ``cost``: the expected-time stop (``draft``); the engine passes its ``COST``, the function's default is the plain
+    # rule. Only as a keyword when on: tools and tests replace ``draft`` with the plain signature
+    more = {"cost": cost} if cost > 0 else {}
+    drafts = draft(e, e.last_streams, [pending], st.pos + 1, min(depth, count - len(out)), sampling, confidence,
+                   **more)
     while len(out) < count and not (stop_eos and out[-1] in w.cfg.eos):
         tokens = [out[-1]] + drafts
         window = constraint.window(tokens, list(range(-1, len(tokens) - 1))) if constraint is not None else None
@@ -492,7 +614,7 @@ def mtp_decode(e: Engine, pending: int, count: int, sampling: Sampling | None, *
         n = min(depth, count - len(out))
         drafts = []
         if n > 0:
-            drafts = draft(e, b.streams[:keep], sampled[:keep], st.pos + 1, n, sampling, confidence)
+            drafts = draft(e, b.streams[:keep], sampled[:keep], st.pos + 1, n, sampling, confidence, **more)
             unabsorbed = None
     torch.cuda.synchronize()
     seconds = time.perf_counter() - start

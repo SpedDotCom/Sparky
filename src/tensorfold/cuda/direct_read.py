@@ -12,6 +12,7 @@ import torch
 
 PIECE = 64 << 20         # bytes a direct read fills: the size of each pinned staging piece
 ALIGN = 4096             # O_DIRECT's file offset, length and buffer alignment
+DEPTH = 4                # host reads: 64 MiB pieces of one read in flight at once (TF_READ_DEPTH; 1: one at a time)
 
 DTYPES = {"BOOL": torch.bool, "U8": torch.uint8, "I8": torch.int8, "U16": torch.uint16, "I16": torch.int16,
           "U32": torch.uint32, "I32": torch.int32, "U64": torch.uint64, "I64": torch.int64, "F16": torch.float16,
@@ -23,14 +24,31 @@ def _up(x: int) -> int:
     return -(-x // ALIGN) * ALIGN
 
 
+def read_depth() -> int:
+    """TF_READ_DEPTH: how many 64 MiB pieces of one host read are in flight at once (unset: ``DEPTH``)."""
+
+    raw = os.environ.get("TF_READ_DEPTH", "").strip()
+    if not raw:
+        return DEPTH
+    try:
+        depth = int(raw)
+    except ValueError:
+        depth = 0
+    if not 1 <= depth <= 64:
+        raise ValueError(f"TF_READ_DEPTH={raw!r}: a whole number of reads in flight, 1 to 64")
+    return depth
+
+
 class Reader:
     """Byte ranges of files as uint8 tensors on a device; ``direct`` is False once O_DIRECT has been refused."""
 
-    def __init__(self) -> None:
+    def __init__(self, depth: int | None = None) -> None:
         self.direct = hasattr(os, "O_DIRECT")
         self.staged = os.name == "nt"               # Windows has no O_DIRECT: reads there buffer into pinned staging
         self.staging: list[list] = []         # [pinned piece, event of its last copy]
         self.turn = 0
+        self.depth = read_depth() if depth is None else int(depth)
+        self.pool = None                      # the threads a host read's pieces run on (``depth`` > 1)
 
     def read(self, path: str | Path, offset: int, n: int, device: str | torch.device = "cpu", *,
              pinned: bool = False) -> torch.Tensor:
@@ -54,6 +72,9 @@ class Reader:
     def close(self) -> None:
         """Give the pinned staging back to the system, not to the host allocator's cache."""
 
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
         if self.staging:
             for _, copied in self.staging:
                 if copied is not None:
@@ -99,17 +120,36 @@ class Reader:
             lead = -block.data_ptr() % ALIGN      # host blocks need not be page-aligned: align the span here
             view = memoryview(block[lead:lead + hi - lo].numpy())
             skip = offset - lo
-            at = 0
-            while at < skip + n:                  # one read of at most PIECE bytes at a time
+            spans, at = [], 0
+            while at < skip + n:                  # reads of at most PIECE bytes each
                 take = min(PIECE, hi - lo - at)
-                self._fill(fd, view[at:at + take], lo + at, min(take, skip + n - at), path)
+                spans.append((at, take, min(take, skip + n - at)))
                 at += take
+            if self.depth > 1 and len(spans) > 1:
+                self._pieces(fd, view, lo, spans, path)
+            else:
+                for at, take, need in spans:
+                    self._fill(fd, view[at:at + take], lo + at, need, path)
         finally:
             os.close(fd)
         out = block[lead + skip:lead + skip + n]
         if pinned or (lead + skip) % 8 == 0:      # pinned: uploaded as bytes, and a clone would not be pinned
             return out
         return out.clone()                        # views as any dtype need an aligned start
+
+    def _pieces(self, fd: int, view: memoryview, lo: int, spans, path) -> None:
+        """Each span's read on the pool, ``depth`` in flight; every read ends before the caller closes ``fd``, and the
+        first failure is raised (an O_DIRECT refusal keeps its errno, so ``read`` falls back to buffered reads)."""
+
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        if self.pool is None:
+            self.pool = ThreadPoolExecutor(self.depth, thread_name_prefix="direct-read")
+        jobs = [self.pool.submit(self._fill, fd, view[at:at + take], lo + at, need, path) for at, take, need in spans]
+        wait(jobs)
+        for job in jobs:
+            if job.exception() is not None:
+                raise job.exception()
 
     def _to_device(self, path, offset: int, n: int, device) -> torch.Tensor:
         if not self.staging:
@@ -291,4 +331,4 @@ def wait_all(futures: list) -> None:
             raise error
 
 
-__all__ = ["ALIGN", "DTYPES", "PIECE", "ReadAhead", "Reader", "SafeTensors", "in_background", "read_header", "wait_all"]
+__all__ = ["ALIGN", "DEPTH", "DTYPES", "PIECE", "ReadAhead", "Reader", "SafeTensors", "in_background", "read_header", "wait_all"]

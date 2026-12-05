@@ -14,7 +14,9 @@ from tensorfold.server.http import make_handler
 
 NAMES = ("requests_running", "requests_waiting", "prompt_tokens_total", "generation_tokens_total",
          "kv_cache_usage_ratio", "mtp_drafted_total", "mtp_accepted_total",
-         "request_latency_seconds", "time_to_first_token_seconds", "request_decode_seconds")
+         "request_latency_seconds", "time_to_first_token_seconds", "request_decode_seconds",
+         "request_time_per_output_token_seconds",
+         "generation_tokens_running", "prompt_tokens_cached_total", "decode_rounds_total", "request_prefill_seconds")
 
 
 def sample(body: str, name: str) -> str:
@@ -66,28 +68,6 @@ def test_mac_metrics_is_prometheus_and_health_stays_json():
         assert other == 200 and strip(again) == strip(body)
         health_status, health_type, health_body = get(httpd.server_port, "/health")
         assert health_status == 200 and "application/json" in health_type and '"status": "ok"' in health_body
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(5)
-
-
-def test_the_footprint_gauge_is_served_where_the_platform_counts_it():
-    """A live process reading, so two scrapes can differ; each route must carry the family once."""
-
-    app = SimpleNamespace(served_name="test", model_ids=["test"], max_batch_size=1)
-    httpd, thread = serve(app)
-    try:
-        for path in ("/metrics", "/v1/metrics"):
-            body = get(httpd.server_port, path)[2]
-            lines = [line for line in body.splitlines()
-                     if line.startswith(f"{metrics.PREFIX}process_footprint_bytes")]
-            if metrics.process_footprint() is None:      # a platform that counts no footprint emits none
-                assert not lines and f"# TYPE {metrics.PREFIX}process_footprint_bytes" not in body
-            else:
-                assert len(lines) == 1
-                assert int(lines[0].split()[-1]) > 0
-                assert f"# TYPE {metrics.PREFIX}process_footprint_bytes gauge" in body
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -167,7 +147,7 @@ def test_cuda_health_folds_drafts_and_drops_running_when_the_request_ends():
     assert health.of(app).snapshot(app)["drafted_total"] == 4
 
 
-def test_decode_seconds_come_from_the_engine_on_cuda_and_from_the_first_token_on_the_mac():
+def test_decode_seconds_come_from_the_engine_on_cuda():
     app = SimpleNamespace()
     out: list[int] = []
     with health.of(app).running(5, out) as request:
@@ -183,55 +163,33 @@ def test_decode_seconds_come_from_the_engine_on_cuda_and_from_the_first_token_on
         request.stats = {}
     assert sample(metrics.render(app), f"{metrics.PREFIX}request_decode_seconds_count") == "1", "no token, no decode"
 
-    mac = SimpleNamespace()
-    started = time.perf_counter()
-    metrics.begin(mac, 6, started)
-    metrics.tokens(3, started)
-    metrics.finish_request()
-    body = metrics.render(mac)
-    assert sample(body, f"{metrics.PREFIX}request_decode_seconds_count") == "1"
-    assert 0 <= float(sample(body, f"{metrics.PREFIX}request_decode_seconds_sum")) <= float(
-        sample(body, f"{metrics.PREFIX}request_latency_seconds_sum"))
 
+def test_tpot_runs_from_the_first_returned_token_to_the_last(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    name = "request_time_per_output_token_seconds"
 
-def test_mac_finish_request_counts_once():
-    app = SimpleNamespace()
-    metrics.begin(app, 6, time.perf_counter())
-    metrics.tokens(3, time.perf_counter())
-    metrics.bind(SimpleNamespace(stream=SimpleNamespace(drafted=5, accepted=2)))
-    metrics.finish_request()
-    metrics.finish_request()
-    body = metrics.render(app)
-    assert sample(body, f"{metrics.PREFIX}prompt_tokens_total") == "6"
-    assert sample(body, f"{metrics.PREFIX}generation_tokens_total") == "3"
-    assert sample(body, f"{metrics.PREFIX}mtp_drafted_total") == "5"
-    assert sample(body, f"{metrics.PREFIX}mtp_accepted_total") == "2"
-    assert sample(body, f"{metrics.PREFIX}request_latency_seconds_count") == "1"
-    assert sample(body, f"{metrics.PREFIX}time_to_first_token_seconds_count") == "1"
-
-
-def test_a_mac_chat_counts_the_reply_the_http_thread_returns():
-    pytest.importorskip("mlx.core")
-    from tests.test_lane_server import make_app
-
-    app = make_app(lanes=1, use_proposer=False)
-    try:
-        reply = app.chat([{"role": "user", "content": "hi"}], max_tokens=4)
-        body = metrics.render(app)
-        drafted = int((reply.get("speculative") or {}).get("drafted", 0))
-        accepted = int((reply.get("speculative") or {}).get("accepted", 0))
-    finally:
-        app.close()
-    assert sample(body, f"{metrics.PREFIX}requests_running") == "0"
-    assert sample(body, f"{metrics.PREFIX}requests_waiting") == "0"
-    assert sample(body, f"{metrics.PREFIX}prompt_tokens_total") == str(reply["prompt_tokens"])
-    assert sample(body, f"{metrics.PREFIX}generation_tokens_total") == str(reply["completion_tokens"])
-    assert sample(body, f"{metrics.PREFIX}mtp_drafted_total") == str(drafted)
-    assert sample(body, f"{metrics.PREFIX}mtp_accepted_total") == str(accepted)
-    assert sample(body, f"{metrics.PREFIX}request_latency_seconds_count") == "1"
-    assert int(reply["completion_tokens"]) > 0
-    assert reply["runtime"]["time_to_first_token"] is not None
-    assert sample(body, f"{metrics.PREFIX}time_to_first_token_seconds_count") == "1"
+    cuda = SimpleNamespace()
+    out: list[int] = []
+    with health.of(cuda).running(5, out, arrived=0.0) as request:
+        now[0] = 1.0
+        out.append(7)
+        request.saw()
+        now[0] = 1.024
+        out.extend([8, 9])
+        request.saw()
+        request.saw()                   # a round with nothing new keeps the last token's time
+        out.append(10)                  # a token the server appends itself has no arrival time
+        request.stats = {"decode_s": 5.0}
+        now[0] = 2.0
+    body = metrics.render(cuda)
+    assert sample(body, f"{metrics.PREFIX}{name}_count") == "1"
+    assert sample(body, f"{metrics.PREFIX}{name}_sum") == "0.012", "the gaps the client saw, not the engine's decode"
+    assert bucket(body, name, "0.01") == "0" and bucket(body, name, "0.015") == "1"
+    assert sample(body, f"{metrics.PREFIX}request_decode_seconds_sum") == "5"
+    with health.of(cuda).running(5, [11], arrived=2.0) as request:
+        request.saw()
+    assert sample(metrics.render(cuda), f"{metrics.PREFIX}{name}_count") == "1", "one token has no gap"
 
 
 def test_a_live_request_is_running_and_the_next_one_is_waiting(tmp_path):
@@ -273,6 +231,7 @@ def test_a_live_request_is_running_and_the_next_one_is_waiting(tmp_path):
         assert int(sample(done, f"{metrics.PREFIX}prompt_tokens_total")) > 0
         assert sample(done, f"{metrics.PREFIX}request_latency_seconds_count") == "2"
         assert sample(done, f"{metrics.PREFIX}time_to_first_token_seconds_count") == "2"
+        assert sample(done, f"{metrics.PREFIX}request_time_per_output_token_seconds_count") == "2"
 
 
 def test_the_vllm_mirror_names_carry_the_same_readings():
@@ -384,3 +343,90 @@ def test_both_http_layers_serve_the_mirrored_and_event_families(tmp_path):
         first.join(WAIT)
         second.join(WAIT)
         assert box["first"][0] == 200 and box["second"][0] == 200, box
+
+
+def test_the_mac_request_path_is_gone():
+    """The Mac app's thread-local request path (begin/bind/tokens/finish_request) had no caller once the Mac server
+    left; the CUDA server counts requests through cuda/health.py (note, tpot)."""
+
+    from pathlib import Path
+
+    gone = ("begin", "bind", "tokens", "finish_request")
+    assert not any(hasattr(metrics, name) or name in metrics.__all__ for name in gone)
+    src = Path(metrics.__file__).resolve().parents[1]
+    assert not any(f"metrics.{name}(" in p.read_text() for p in src.rglob("*.py") for name in gone)
+
+
+def test_cuda_metrics_carry_the_health_figures_it_lacked():
+    app = SimpleNamespace()
+    out: list[int] = []
+    with health.of(app).running(5, out) as request:
+        out.extend([7, 8])
+        during = metrics.render(app)
+        figures = health.of(app).snapshot(app)
+        assert sample(during, f"{metrics.PREFIX}generation_tokens_running") == "2"
+        assert int(sample(during, f"{metrics.PREFIX}generation_tokens_total")) + 2 == figures["completion_tokens_total"]
+        out.append(9)
+        request.stats = {"prefill_s": 0.25, "decode_s": 0.5, "rounds": 2, "cached": 3, "drafted": 2, "accepted": 1}
+    body = metrics.render(app)
+    figures = health.of(app).snapshot(app)
+    assert sample(body, f"{metrics.PREFIX}generation_tokens_running") == "0"
+    assert sample(body, f"{metrics.PREFIX}generation_tokens_total") == str(figures["completion_tokens_total"]) == "3"
+    assert sample(body, f"{metrics.PREFIX}prompt_tokens_cached_total") == str(figures["cached_tokens_total"]) == "3"
+    assert sample(body, f"{metrics.PREFIX}decode_rounds_total") == str(figures["rounds_total"]) == "2"
+    assert float(sample(body, f"{metrics.PREFIX}request_prefill_seconds_sum")) == figures["prefill_seconds_total"]
+    assert sample(body, f"{metrics.PREFIX}request_prefill_seconds_count") == "1"
+    assert bucket(body, "request_prefill_seconds", "0.1") == "0"
+    assert bucket(body, "request_prefill_seconds", "0.25") == "1"
+    with health.of(app).running(5, [1]) as request:
+        request.stats = {"decode_s": 0.1}
+    assert sample(metrics.render(app), f"{metrics.PREFIX}request_prefill_seconds_count") == "1", "no pass, no sample"
+
+
+def test_the_running_limit_is_read_where_the_engine_has_one():
+    assert f"{metrics.PREFIX}requests_running_max" not in metrics.render(SimpleNamespace())
+    mac = SimpleNamespace(max_batch_size=4)
+    assert sample(metrics.render(mac), f"{metrics.PREFIX}requests_running_max") == "4"
+    decoder = SimpleNamespace(streams={}, filling=(), live=lambda: 0)
+    cuda = SimpleNamespace(engine=SimpleNamespace(scheduler=SimpleNamespace(decoder=decoder, waiting=None, held=None,
+                                                                            max_streams=8)))
+    assert sample(metrics.render(cuda), f"{metrics.PREFIX}requests_running_max") == "8"
+
+
+def test_the_prefill_mirror_carries_the_same_readings():
+    app = SimpleNamespace()
+    metrics.note(app, prompt=10, generation=2, cached=6, rounds=2, prefill=0.3, latency=1.0, ttft=0.4)
+    metrics.note(app, prompt=5, generation=1, latency=0.5, ttft=0.2)
+    body = metrics.render(app)
+    assert sample(body, f"{metrics.PREFIX}prompt_tokens_cached_total") == "6"
+    for suffix in ("_sum", "_count"):
+        assert sample(body, f"{metrics.PREFIX}request_prefill_time_seconds{suffix}") == \
+            sample(body, f"{metrics.PREFIX}request_prefill_seconds{suffix}")
+    assert bucket(body, "request_prefill_time_seconds", "0.5") == bucket(body, "request_prefill_seconds", "0.5") == "1"
+
+
+def test_the_cuda_server_s_metrics_agree_with_its_health(tmp_path):
+    pytest.importorskip("jinja2")
+    from tests.test_cuda_server_disconnect import MESSAGES, WAIT, app_for, post, serving
+    from tests.test_cuda_server_health import StatsEngine, health_of
+
+    engine = StatsEngine(hold_at=2)
+    app = app_for(tmp_path, engine)
+    with serving(app) as port:
+        box: dict = {}
+        worker = threading.Thread(target=lambda: box.update(reply=post(port, {"messages": MESSAGES,
+                                                                              "max_tokens": 4})))
+        worker.start()
+        assert engine.held.wait(WAIT)
+        during, figures = get(port, "/metrics")[2], health_of(port)
+        assert sample(during, f"{metrics.PREFIX}generation_tokens_running") == "2"
+        assert figures["completion_tokens_total"] == 2
+        engine.release.set()
+        worker.join(WAIT)
+        assert box["reply"][0] == 200, box
+        done, figures = get(port, "/metrics")[2], health_of(port)
+    assert sample(done, f"{metrics.PREFIX}generation_tokens_running") == "0"
+    assert int(sample(done, f"{metrics.PREFIX}generation_tokens_total")) == figures["completion_tokens_total"] == 4
+    assert int(sample(done, f"{metrics.PREFIX}prompt_tokens_cached_total")) == figures["cached_tokens_total"] == 2
+    assert int(sample(done, f"{metrics.PREFIX}decode_rounds_total")) == figures["rounds_total"] == 4
+    assert float(sample(done, f"{metrics.PREFIX}request_prefill_seconds_sum")) == figures["prefill_seconds_total"]

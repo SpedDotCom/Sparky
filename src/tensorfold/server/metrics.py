@@ -9,23 +9,24 @@ never emitted at a fabricated zero.
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
 
-from tensorfold.server.memory_budget import process_footprint
 
 PREFIX = "tensorfold:"
 # Request and time-to-first-token histograms share these upper edges. +Inf is added when rendered.
 BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
+# A token's share of decode runs in milliseconds, below BUCKETS' first edge on a fast model.
+TPOT_BUCKETS = (0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3,
+                0.5, 1.0)
 _MADE = threading.Lock()
-_local = threading.local()
 
 
 class Histogram:
     """Counts in one bucket each. Render adds them up into Prometheus's cumulative buckets."""
 
-    def __init__(self) -> None:
-        self.counts = [0] * (len(BUCKETS) + 1)
+    def __init__(self, edges: tuple[float, ...] = BUCKETS) -> None:
+        self.edges = edges
+        self.counts = [0] * (len(edges) + 1)
         self.total = 0.0
         self.n = 0
 
@@ -33,14 +34,14 @@ class Histogram:
         value = max(0.0, float(value))
         self.n += 1
         self.total += value
-        for i, edge in enumerate(BUCKETS):
+        for i, edge in enumerate(self.edges):
             if value <= edge:
                 self.counts[i] += 1
                 return
         self.counts[-1] += 1
 
     def copy(self) -> "Histogram":
-        other = Histogram()
+        other = Histogram(self.edges)
         other.counts = list(self.counts)
         other.total, other.n = self.total, self.n
         return other
@@ -55,24 +56,36 @@ class Metrics:
         self.generation = 0
         self.drafted = 0
         self.accepted = 0
+        self.cached = 0
+        self.rounds = 0
         self.latency = Histogram()
         self.ttft = Histogram()
         self.decode = Histogram()
+        self.prefill = Histogram()
         self.http_requests: dict[tuple[str, int], int] = {}
+        self.tpot = Histogram(TPOT_BUCKETS)
+        self.live: dict[int, int] = {}      # a running Mac request's generated tokens so far, by its HTTP thread
 
     def add(self, *, prompt: int, generation: int, drafted: int, accepted: int,
-            latency: float | None, ttft: float | None, decode: float | None = None) -> None:
+            latency: float | None, ttft: float | None, decode: float | None = None,
+            tpot: float | None = None, cached: int = 0, rounds: int = 0, prefill: float | None = None) -> None:
         with self.lock:
             self.prompt += int(prompt)
             self.generation += int(generation)
             self.drafted += int(drafted)
             self.accepted += int(accepted)
+            self.cached += int(cached)
+            self.rounds += int(rounds)
+            if prefill is not None:
+                self.prefill.observe(prefill)
             if latency is not None:
                 self.latency.observe(latency)
             if ttft is not None:
                 self.ttft.observe(ttft)
             if decode is not None:
                 self.decode.observe(decode)
+            if tpot is not None:
+                self.tpot.observe(tpot)
 
 
 def of(app: Any) -> Metrics:
@@ -86,13 +99,14 @@ def of(app: Any) -> Metrics:
 
 
 def note(app: Any, *, prompt: int = 0, generation: int = 0, drafted: int = 0, accepted: int = 0,
-         latency: float | None = None, ttft: float | None = None, decode: float | None = None) -> None:
+         latency: float | None = None, ttft: float | None = None, decode: float | None = None,
+         tpot: float | None = None, cached: int = 0, rounds: int = 0, prefill: float | None = None) -> None:
     """Fold one finished request. A missing app is a no-op."""
 
     if app is None:
         return
     of(app).add(prompt=prompt, generation=generation, drafted=drafted, accepted=accepted,
-                latency=latency, ttft=ttft, decode=decode)
+                latency=latency, ttft=ttft, decode=decode, tpot=tpot, cached=cached, rounds=rounds, prefill=prefill)
 
 
 def http_request(app: Any, key: str, status: int) -> None:
@@ -104,51 +118,12 @@ def http_request(app: Any, key: str, status: int) -> None:
         counters.http_requests[pair] = counters.http_requests.get(pair, 0) + 1
 
 
-def begin(app: Any, prompt: int, started: float) -> None:
-    """The Mac request on this thread, from arrival, counted once when ``finish_request`` runs."""
+def tpot(first: float | None, last: float | None, generated: int) -> float | None:
+    """vLLM's TPOT: first to last generated token over the gaps between them; one token has none."""
 
-    _local.armed = True
-    _local.app = app
-    _local.prompt = int(prompt)
-    _local.generation = 0
-    _local.started = float(started)
-    _local.first = 0.0
-    _local.job = None
-
-
-def bind(job: Any) -> None:
-    """The job whose stream holds this request's draft counts (a rerun replaces a preempted one)."""
-
-    if getattr(_local, "armed", False):
-        _local.job = job
-
-
-def tokens(count: int, first: float) -> None:
-    """Generated tokens so far, and the clock time of the first one."""
-
-    if not getattr(_local, "armed", False):
-        return
-    _local.generation = int(count)
-    if first and not _local.first:
-        _local.first = float(first)
-
-
-def finish_request() -> None:
-    """Count the Mac request begun on this thread. Safe when none was begun."""
-
-    if not getattr(_local, "armed", False):
-        return
-    _local.armed = False
-    job = _local.job
-    stream = getattr(job, "stream", None) if job is not None else None
-    ended = time.perf_counter()
-    ttft = (_local.first - _local.started) if _local.first else None
-    # Decode runs from the first generated token to the end; a request that generated nothing has none.
-    decode = max(0.0, ended - _local.first) if _local.first else None
-    note(_local.app, prompt=_local.prompt, generation=_local.generation,
-         drafted=int(getattr(stream, "drafted", 0) or 0),
-         accepted=int(getattr(stream, "accepted", 0) or 0),
-         latency=max(0.0, ended - _local.started), ttft=ttft, decode=decode)
+    if not first or not last or generated < 2:
+        return None
+    return max(0.0, last - first) / (generated - 1)
 
 
 def render(app: Any) -> str:
@@ -158,9 +133,15 @@ def render(app: Any) -> str:
     with metrics.lock:
         prompt, generation = metrics.prompt, metrics.generation
         drafted, accepted = metrics.drafted, metrics.accepted
+        cached, rounds = metrics.cached, metrics.rounds
         latency, ttft, decode = metrics.latency.copy(), metrics.ttft.copy(), metrics.decode.copy()
+        prefill = metrics.prefill.copy()
         requests = dict(metrics.http_requests)
+        per_token = metrics.tpot.copy()
+        streamed = sum(metrics.live.values())
     running, waiting = _requests(app)
+    streamed += _cuda_streamed(app)
+    most = _most(app)
     pools = _pools(app)
     lines: list[str] = []
     if requests:
@@ -175,6 +156,18 @@ def render(app: Any) -> str:
             [f"{PREFIX}prompt_tokens_total {prompt}"])
     _family(lines, "generation_tokens_total", "counter", "Generated tokens of finished requests.",
             [f"{PREFIX}generation_tokens_total {generation}"])
+    _family(lines, "generation_tokens_running", "gauge",
+            "Tokens the running requests have generated so far. Plus generation_tokens_total, it counts tokens "
+            "as they are generated.", [f"{PREFIX}generation_tokens_running {streamed}"])
+    _family(lines, "prompt_tokens_cached_total", "counter",
+            "Prompt tokens of finished requests read from a kept prompt state instead of prefilled (vLLM's name).",
+            [f"{PREFIX}prompt_tokens_cached_total {cached}"])
+    _family(lines, "decode_rounds_total", "counter",
+            "Decode rounds of finished requests. generation_tokens_total over it is the tokens a round.",
+            [f"{PREFIX}decode_rounds_total {rounds}"])
+    if most is not None:
+        _family(lines, "requests_running_max", "gauge", "Requests the engine runs together at most.",
+                [f"{PREFIX}requests_running_max {most}"])
     _family(lines, "kv_cache_usage_ratio", "gauge",
             "Tokens in a stream cache divided by that stream's context window.",
             [f'{PREFIX}kv_cache_usage_ratio{{pool="{pool}"}} {_num(ratio)}' for pool, ratio in pools])
@@ -187,13 +180,10 @@ def render(app: Any) -> str:
     _histogram(lines, "request_decode_seconds",
                "Seconds a finished request spent decoding. Its sum over generation_tokens_total is the decode rate.",
                decode)
-    # the process's own footprint, where the platform counts it (macOS): weights, caches and streams as one number
-    footprint = process_footprint()
-    if footprint is not None:
-        _family(lines, "process_footprint_bytes", "gauge",
-                "This process's physical footprint as the OS counts it, Metal buffers included; "
-                "only where the platform reports one (macOS).",
-                [f"{PREFIX}process_footprint_bytes {footprint}"])
+    _histogram(lines, "request_time_per_output_token_seconds",
+               "A finished request's first to last generated token over the tokens less one (vLLM's TPOT).",
+               per_token)
+    _histogram(lines, "request_prefill_seconds", "Seconds a finished request's prompt pass took.", prefill)
     # vLLM names, identical values: a vLLM dashboard needs only the "tensorfold:" prefix swapped.
     _family(lines, "num_requests_running", "gauge",
             "Requests in prefill or decode. A mirror of tensorfold:requests_running.",
@@ -213,6 +203,8 @@ def render(app: Any) -> str:
                "Seconds from arrival to the reply leaving, under vLLM's name.", latency)
     _histogram(lines, "request_decode_time_seconds",
                "Seconds a finished request spent decoding, under vLLM's name.", decode)
+    _histogram(lines, "request_prefill_time_seconds",
+               "Seconds a finished request's prompt pass took, under vLLM's name.", prefill)
     # per-request event counts; a family is left out where this server doesn't count the event, never a fake zero
     disconnects, preempted = _endings(app)
     if disconnects is not None:
@@ -251,7 +243,7 @@ def _histogram(lines: list[str], name: str, help_text: str, hist: Histogram) -> 
     lines.append(f"# HELP {full} {help_text}")
     lines.append(f"# TYPE {full} histogram")
     cumulative = 0
-    for edge, count in zip(BUCKETS, hist.counts):
+    for edge, count in zip(hist.edges, hist.counts):
         cumulative += count
         lines.append(f'{full}_bucket{{le="{_edge(edge)}"}} {cumulative}')
     lines.append(f'{full}_bucket{{le="+Inf"}} {cumulative + hist.counts[-1]}')
@@ -286,6 +278,28 @@ def _requests(app: Any) -> tuple[int, int]:
         return running, 0
     parked = getattr(turns, "parked", None)
     return running, int(parked if parked is not None else getattr(turns, "waiting", 0) or 0)
+
+
+def _cuda_streamed(app: Any) -> int:
+    """The CUDA server's running replies' tokens so far, as its /health counts them."""
+
+    health = getattr(app, "health", None)
+    lock, live = getattr(health, "lock", None), getattr(health, "live", None)
+    if lock is None or not live:
+        return 0
+    with lock:
+        return sum(len(getattr(request, "out", None) or ()) for request in live)
+
+
+def _most(app: Any) -> int | None:
+    """The engine's limit on requests running together, or None where it has none to read."""
+
+    scheduler = getattr(getattr(app, "engine", None), "scheduler", None)
+    for owner, name in ((scheduler, "max_streams"), (app, "max_batch_size")):
+        n = _positive(getattr(owner, name, None) if owner is not None else None)
+        if n:
+            return n
+    return None
 
 
 def _endings(app: Any) -> tuple[int | None, int | None]:
@@ -379,5 +393,4 @@ def _edge(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
 
-__all__ = ["BUCKETS", "PREFIX", "Histogram", "Metrics", "begin", "bind", "finish_request", "note", "of", "render",
-           "send", "tokens"]
+__all__ = ["BUCKETS", "PREFIX", "TPOT_BUCKETS", "Histogram", "Metrics", "note", "of", "render", "send", "tpot"]

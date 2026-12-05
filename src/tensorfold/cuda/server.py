@@ -52,6 +52,8 @@ class PreparedRequest:
     vision: Any = None
     grammar: Any = None     # (spec, compiled grammar) of the request's response_format, or None
     think_budget: int = 0   # reply tokens before the server closes a think block the reply leaves open (0: no limit)
+    effort: str = "none"    # the reasoning effort the template hears ("none": not thinking, or none named)
+    request_id: str = ""    # the reply's id, set by the HTTP handler, so the server's lines match what the client got
 
 
 def _native_context(model_dir: Path) -> int:
@@ -73,7 +75,8 @@ class App:
                  sampling: dict[str, Any] | None = None, max_tokens: int = 4096,
                  context_window: int | None = None, reasoning_effort: str | None = None, thinking_budget: int = 0,
                  aliases: tuple[str, ...] | list[str] = (), vision_max_images: int | None = None,
-                 vision_image_tokens: int | None = None):
+                 vision_image_tokens: int | None = None,
+                 background_ids: tuple[str, ...] | frozenset[str] = ()):
         from tokenizers import Tokenizer
 
         self.engine = engine
@@ -83,6 +86,7 @@ class App:
                         **({} if vision_image_tokens is None else {"max_visual_tokens": vision_image_tokens}))
         self.served = served
         self.aliases = tuple(str(alias).strip() for alias in aliases if str(alias).strip())
+        self.background_ids = frozenset(background_ids)   # --name-priority ID=background: a default for this id
         self.model_dir = Path(model_dir)
         self.tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
         self.template = ChatTemplate(model_dir)
@@ -244,14 +248,16 @@ class App:
         effort = heard_effort(fields.get("reasoning_effort"), getattr(self, "reasoning_effort", None), levels)
         if thinking and effort:
             kwargs["reasoning_effort"] = effort
+        heard = effort if thinking and effort else "none"
         budget = parse_numbers({"thinking_budget": body.get("thinking_budget")})["thinking_budget"]
         budget = int(budget or getattr(self, "thinking_budget", 0)) if chat and thinking else 0     # 0: the default
         spec = grammar.request_spec(body)
         top = probability_options(body, supported=bool(getattr(self.engine, "supports_logprobs", False)))
         if top is not None:
-            if not chat or body.get("stream") or thinking or tools or stop or spec is not None or budget:
-                raise RequestError("logprobs support nonstreamed text chat with thinking off, without tools, "
-                                   "stop strings or structured output")
+            unsplit = thinking and self.tok.token_to_id("</think>") is None    # no token to find the answer by
+            if not chat or body.get("stream") or unsplit or tools or stop or spec is not None or budget:
+                raise RequestError("logprobs support nonstreamed text chat without tools, stop strings, structured "
+                                   "output or a thinking budget")
             if not hasattr(self, "_probability_decoder"):
                 self._probability_decoder = TokenBytes(self.tok)
         compiled = (spec, self._grammars().compile(spec)) if spec is not None else None
@@ -274,7 +280,7 @@ class App:
                                           limits=getattr(self, "image_limits", DEFAULT_LIMITS))
                 return PreparedRequest(rendered.tokens, max_tokens, tools, thinking,
                                        self.sampling_for(body, rendered.tokens), ignore_eos=ignore_eos, stop=stop,
-                                       vision=rendered.vision, grammar=compiled, think_budget=budget)
+                                       vision=rendered.vision, grammar=compiled, think_budget=budget, effort=heard)
             text = render(body["messages"])
             prompt = self.tok.encode(text, add_special_tokens=False).ids
         elif isinstance(body.get("prompt"), list):       # token ids (vLLM's and OpenAI's form): served as given
@@ -288,7 +294,7 @@ class App:
             raise RequestError("rendered prompt is empty")
         # sampling is resolved here, so a malformed control is refused before a stream opens
         return PreparedRequest(prompt, max_tokens, tools, thinking, self.sampling_for(body, prompt),
-                               ignore_eos=ignore_eos, stop=stop, grammar=compiled, think_budget=budget)
+                               ignore_eos=ignore_eos, stop=stop, grammar=compiled, think_budget=budget, effort=heard)
 
     def token_ids(self, value: Any, field: str = "prompt") -> list[int]:
         """Token ids as a request gives them (a list, or a list holding one list); RequestError outside the
@@ -375,7 +381,15 @@ class App:
         return prepared
 
     def sampling_for(self, body: dict[str, Any], prompt: list[int]):
-        """Keyed sampling (the seed, else one drawn from the prompt), or None for greedy; RequestError if malformed."""
+        """Keyed sampling (the request's seed, else a fresh random one), or None for greedy; RequestError if malformed.
+
+        Without a ``seed`` every request draws a new seed, as OpenAI-compatible servers do, so repeated identical
+        requests are independent samples. The old prompt-derived seed (the same conversation always samples the
+        same reply) collapsed a benchmark's sampled repeats into one draw; ``TF_PROMPT_SEED=1`` restores it. The seed
+        is drawn once, in ``prepare``, so a gated request's continuation runs keep it."""
+
+        import os
+        import secrets
 
         from tensorfold.engine.exact_sampling import Sampling, seed_for
 
@@ -387,15 +401,20 @@ class App:
         top_k = fields.get("top_k", self.sampling["top_k"])
         top_p = fields.get("top_p", self.sampling["top_p"])
         min_p = fields.get("min_p", self.sampling.get("min_p", 0.0))
-        return Sampling(int(seed) if seed is not None else seed_for(prompt), temp, int(top_k), float(top_p),
-                        float(min_p))
+        if seed is None:
+            prompt_seed = os.environ.get("TF_PROMPT_SEED", "").strip().lower() in ("1", "true", "yes", "on")
+            seed = seed_for(prompt) if prompt_seed else secrets.randbits(63)
+        return Sampling(int(seed), temp, int(top_k), float(top_p), float(min_p))
 
     def run(self, body: dict[str, Any], chat: bool, emit: Callable[[dict[str, Any]], bool], *,
             prepared: PreparedRequest | None = None, cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
-        """One reply; once ``cancelled()`` holds, a waiting request raises ``RequestCancelled`` unstarted, a running one stops at its next round and raises it after ``generate``."""
+        """One reply; once ``cancelled()`` holds, a waiting request raises ``RequestCancelled`` unstarted, a running one stops at its next round and raises it after ``generate``.
+
+        An engine whose ``generate`` takes ``cancelled`` is handed it, and stops a prefilling prompt at its next pass."""
 
         arrived = time.perf_counter()
         prepared = prepared if prepared is not None else self.prepare(body, chat)
+        rid = prepared.request_id or f"req-{uuid.uuid4().hex[:12]}"
         prompt, max_tokens = prepared.prompt, prepared.max_tokens
         tools, thinking = prepared.tools, prepared.thinking
         policy = ToolCallPolicy(body)
@@ -430,7 +449,7 @@ class App:
         serving: list[Any] = [None]
 
         def on_tokens(new: list[int]) -> bool:
-            # True stops the engine after this round; engines that finish on both ranks keep calling and get True
+            # True stops the engine after this round (two-rank GLM: the next one); a running engine keeps getting True
             if stopped["client"] or stopped["stop"] or failed:
                 return True
             try:
@@ -482,11 +501,14 @@ class App:
             options["probabilities"] = probabilities
         if takes_stop_eos:
             options["stop_eos"] = not prepared.ignore_eos
+        if cancelled is not None and "cancelled" in inspect.signature(self.engine.generate).parameters:
+            options["cancelled"] = cancelled           # the engine also asks between prompt passes, not only rounds
         shaped = prepared.grammar is not None or prepared.think_budget > 0
         think_end = self.tok.token_to_id("</think>") if chat and thinking and shaped else None
         budget = self._think_budget(prepared, think_end)
-        # priority "background" (or a session-title request): after the others, as on the Mac
-        background = body.get("priority") == "background" or (chat and is_title_request(body.get("messages"), tools))
+        # background: the request's own priority, else --name-priority's default for its id; title requests always
+        by_name = "priority" not in body and self.reply_model(body) in getattr(self, "background_ids", ())
+        background = body.get("priority") == "background" or by_name or (chat and is_title_request(body.get("messages"), tools))
         concurrent = getattr(self.engine, "concurrent", False)
         turns = None if concurrent else self._turns()
         if concurrent and background and "background" in inspect.signature(self.engine.generate).parameters:
@@ -519,25 +541,34 @@ class App:
             return stats
 
         # an engine that decodes concurrent requests together (``concurrent``) takes them as they come
-        if turns is not None:
-            turns.take(background, cancelled)
         try:
-            if cancelled is not None and cancelled():                # the client left while this request waited
-                raise RequestCancelled("the client left before the request started")
-            with health.of(self).running(len(prompt), out, arrived) as request:  # /health reads ``out``; rounds never call in
-                serving[0] = request
-                try:
-                    stats = request.stats = generate_gated(generate, prompt, max_tokens, gates, on_tokens)
-                finally:
-                    serving[0] = None
-        finally:
             if turns is not None:
-                turns.give()
-        if failed:
-            raise failed[0]
-        if stopped["client"]:                                        # as the Mac server: nothing more is written
-            raise RequestCancelled("the client left during the reply")
+                turns.take(background, cancelled)
+            queued = time.perf_counter() - arrived if turns is not None else None    # waiting for the engine's turn
+            try:
+                if cancelled is not None and cancelled():                # the client left while this request waited
+                    raise RequestCancelled("the client left before the request started")
+                with health.of(self).running(len(prompt), out, arrived) as request:  # /health reads ``out``; rounds never call in
+                    serving[0] = request
+                    try:
+                        stats = request.stats = generate_gated(generate, prompt, max_tokens, gates, on_tokens)
+                    finally:
+                        serving[0] = None
+            finally:
+                if turns is not None:
+                    turns.give()
+            if failed:
+                raise failed[0]
+            if stopped["client"]:                                        # as the Mac server: nothing more is written
+                raise RequestCancelled("the client left during the reply")
+        except RequestError:
+            raise                                   # a refusal: the handler prints why
+        except Exception as exc:
+            print_ended(rid, exc, len(prompt), out, arrived)
+            raise
         stats = {**(stats or {}), "token_sha": token_sha(out)}
+        if sampling is not None:                      # the seed drawn, so a sampled reply can be reproduced
+            stats["seed"] = int(sampling.seed)
         reasoning, answer = visible(True)
         final: dict[str, Any] = {}
         if len(reasoning) > sent["reasoning"]:
@@ -546,7 +577,7 @@ class App:
         text = stops.visible(raw_text)
         raw_answer = split_thinking(text, finished=True)[1] if chat and thinking else text
         content, calls = parse_tool_calls(raw_answer, tools, max_calls=policy.max_calls) if tools else (answer, None)
-        content = policy.content(content) if tools else content
+        content = policy.parsed_content(content) if tools else content
         tail = content[sent["content"]:] if content.startswith(answer[:sent["content"]]) else ""
         if tail:
             final["content"] = tail
@@ -554,11 +585,17 @@ class App:
         warning = unanswered(finish, chat and thinking, content, calls)
         if warning:
             print(warning, flush=True)
-        print_done(len(prompt), (cached or [0])[0], thinking, out, finish, stats, request)
+        rounds = getattr(getattr(getattr(self.engine, "scheduler", None), "decoder", None), "rounds", None)
+        print_done(rid, len(prompt), (cached or [0])[0], thinking, prepared.effort, out, finish, stats, request, queued,
+                   graphs=rounds.summary() if hasattr(rounds, "summary") else None)
         if body.get("return_token_ids"):              # the reply's ids in the "tensorfold" block, for exactness checks
             stats = {**(stats or {}), "token_ids": [int(t) for t in out]}
-        logprobs = (self._probability_decoder.format(probabilities.emitted(out), ends)
-                    if probabilities is not None else None)
+        logprobs = None
+        if probabilities is not None:               # a thinking reply's rows are its answer's, as ``content`` is
+            rows = probabilities.emitted(out)
+            if chat and thinking:
+                rows = self._probability_decoder.answer(rows, self.tok.token_to_id("</think>"))
+            logprobs = self._probability_decoder.format(rows, ends)
         # the calls already sent as deltas; the handler sends the rest (a call the streamer could not follow)
         streamed = calls_stream.index + 1 if calls_stream is not None and calls_stream.streamed else 0
         return {"final": final, "calls": calls, "finish": finish, "content": content, "reasoning": reasoning,
@@ -621,19 +658,32 @@ def token_sha(tokens: list[int]) -> str:
     return hashlib.sha256(",".join(str(int(t)) for t in tokens).encode()).hexdigest()[:12]
 
 
-def print_done(prompt: int, cached: int, thinking: bool, out: list[int], finish: str, stats: dict[str, Any],
-               request: Any) -> None:
-    """The Mac server's ``done`` line for a finished reply; tok/s runs from the first token to the last."""
+def print_done(rid: str, prompt: int, cached: int, thinking: bool, effort: str, out: list[int], finish: str,
+               stats: dict[str, Any], request: Any, queued: float | None, graphs: str | None = None) -> None:
+    """The Mac server's ``done`` line for a finished reply; tok/s runs from the first token to the last. ``graphs``:
+    the --parallel round graphs' cumulative counts (multi_graphs.RoundGraphs.summary), appended when given."""
 
     ended = time.perf_counter()
     first, started = getattr(request, "first", None), getattr(request, "started", ended)
     decode = ended - first if first is not None else 0.0
     rate = (len(out) - 1) / decode if decode > 0 and len(out) > 1 else 0.0
-    print(f"[tensorfold] done req-{uuid.uuid4().hex[:12]} prompt={prompt} cached={cached} thinking={thinking} "
+    kept = stats.get("kept")                  # an engine's kept prompts, in the Mac server's checkpoints= terms
+    print(f"[tensorfold] done {rid} prompt={prompt} cached={cached} thinking={thinking} effort={effort} "
           f"tokens={len(out)} sha={token_sha(out)} finish={finish} tok/s={rate:.1f} "
-          f"ttft={(first - started) if first is not None else -1:.2f}s prefill={stats.get('prefill_s', -1):.2f}s "
-          f"rounds={stats.get('rounds', 0)} accepted={stats.get('accepted', 0)}/{stats.get('drafted', 0)}",
-          flush=True)
+          + (f"queued={queued:.2f}s " if queued is not None else "")
+          + f"ttft={(first - started) if first is not None else -1:.2f}s prefill={stats.get('prefill_s', -1):.2f}s "
+          f"rounds={stats.get('rounds', 0)} accepted={stats.get('accepted', 0)}/{stats.get('drafted', 0)}"
+          + (f" checkpoints={kept['entries']} ({kept['bytes'] / 1024**3:.2f} GiB, hits={kept['hits']} "
+             f"misses={kept['misses']} evictions={kept['evictions']})" if kept else "")
+          + (f" graphs {graphs}" if graphs else ""), flush=True)
+
+
+def print_ended(rid: str, exc: BaseException, prompt: int, out: list[int], arrived: float) -> None:
+    """A request that ends without a reply: its client left, or it failed (the handler prints the error)."""
+
+    reason = "client-left" if isinstance(exc, RequestCancelled) else f"error ({type(exc).__name__})"
+    print(f"[tensorfold] ended {rid} reason={reason} prompt={prompt} tokens={len(out)} "
+          f"after={time.perf_counter() - arrived:.2f}s", flush=True)
 
 
 from tensorfold.cuda.http import Server, make_handler, serve, usage_of  # noqa: E402,F401  (the HTTP side)

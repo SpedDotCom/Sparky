@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from .forward import compute, stage
+from .heads import launch_key
 from .mtp import mtp_compute, mtp_stage
 
 
@@ -13,8 +14,8 @@ class Graphs:
         self.e = e
         self.max_rows = max_rows
         self.main: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
-        self.mtp: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
-        self.mtp_out: dict[tuple[int, int], torch.Tensor] = {}
+        self.mtp: dict[tuple, torch.cuda.CUDAGraph] = {}
+        self.mtp_out: dict[tuple, torch.Tensor] = {}
         self.pool = torch.cuda.graph_pool_handle()
         self.captures = 0
 
@@ -22,9 +23,11 @@ class Graphs:
         import gc
 
         torch.cuda.synchronize()
-        gc.collect()
         g = torch.cuda.CUDAGraph()
-        # Collecting old graphs calls cuGraphExecDestroy and invalidates an active capture.
+        # no garbage collection while capturing: collecting an old engine's graphs calls cuGraphExecDestroy, which
+        # invalidates the capture (seen when one process built a second engine). A collect before every capture
+        # would put a full traversal on the critical path of a mid-reply recapture set, and the graphs an
+        # engine drops are already reaped by reference counting when its slot is reallocated.
         enabled = gc.isenabled()
         gc.disable()
         try:
@@ -68,7 +71,7 @@ class Graphs:
         if n > self.max_rows:
             return mtp_compute(w, segs, b)
         context = self._bucket(st.mtp_len + n)
-        key = (n, context)
+        key = (n, context) + launch_key(segs)            # a second MTP head has its own graphs
         g = self.mtp.get(key)
         if g is None:
             out = mtp_compute(w, segs, b, context=context)     # eager warm-up; its result is the view replays fill
@@ -93,8 +96,12 @@ class Graphs:
                 self.forward([0] * R)
         st.cur = saved
         if e.mbuf is not None:
-            for n in range(1, rows + 1):
-                self.mtp_forward([0] * n, e.buf.streams[:n])
+            head = getattr(st, "mtp_head", 0)
+            for h in range(len(getattr(e.w, "mtp_heads", None) or [None])):      # every MTP head
+                st.mtp_head = h
+                for n in range(1, rows + 1):
+                    self.mtp_forward([0] * n, e.buf.streams[:n])
+            st.mtp_head = head
         torch.cuda.synchronize()
         return self.captures - before
 

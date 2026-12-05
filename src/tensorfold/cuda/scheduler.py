@@ -8,8 +8,12 @@ import queue
 import threading
 from typing import Any, Callable
 
+from tensorfold.server.cancellation import RequestCancelled
+
 from .memory_gate import NoRoom
 from .streams import Stream
+
+POLL = 0.05             # seconds between a waiting caller's checks that its client is still there (``cancelled``)
 
 
 class Waiting(queue.PriorityQueue):
@@ -68,17 +72,31 @@ class Scheduler:
 
     def submit(self, prompt: list[int], count: int, sampling: Any, draft: bool,
                emit: Callable[[list[int]], bool | None], stop_eos: bool = True, *, vision: Any = None,
-               constraint: Any = None, background: bool = False, probabilities: Any = None) -> dict:
-        """Decode one request; ``emit`` runs on the calling thread and returns True to stop. Returns its stats."""
+               constraint: Any = None, background: bool = False, probabilities: Any = None,
+               cancelled: Callable[[], bool] | None = None) -> dict:
+        """Decode one request; ``emit`` runs on the calling thread and returns True to stop. Returns its stats.
+
+        ``cancelled`` (the client has gone) is asked on the calling thread every ``POLL`` seconds until it holds; the
+        worker then drops the request unstarted, or between two prompt passes (``Stream.gone``), and this raises
+        RequestCancelled. A decoding stream still ends through ``emit``."""
 
         box: queue.Queue = queue.Queue()
+        left = threading.Event() if cancelled is not None else None
         stream = Stream(list(prompt), max(1, count), sampling, draft=draft, stop_eos=stop_eos, vision=vision,
-                        constraint=constraint, background=background, probabilities=probabilities)
+                        constraint=constraint, background=background, probabilities=probabilities, left=left)
         cancel = [False]
         stream.emit = lambda new: (box.put(("tokens", new)), cancel[0])[1]
         self.waiting.put((stream, box))
         while True:
-            kind, value = box.get()
+            if left is not None and not left.is_set():
+                try:
+                    kind, value = box.get(timeout=POLL)
+                except queue.Empty:
+                    if cancelled():
+                        left.set()
+                    continue
+            else:
+                kind, value = box.get()
             if kind == "tokens":
                 if not cancel[0] and emit(value):
                     cancel[0] = True                 # the client left: the stream ends after its next round
@@ -126,6 +144,9 @@ class Scheduler:
                     stream, box = self.waiting.get_nowait()
                 except queue.Empty:
                     break
+            if stream.gone:                          # its client left while it waited: never started
+                box.put(("error", RequestCancelled("the client left before the request started")))
+                continue
             self.boxes[id(stream)] = box
             try:
                 self.decoder.admit(stream)
@@ -167,9 +188,24 @@ class Scheduler:
         while True:
             self._yield()
             idle = not self.decoder.live() and self.held is None
-            first = self.waiting.get() if idle else None                              # idle: wait for a request
-            if idle and first is None:
-                return                                                                # close()
+            first = None
+            if idle:                                                                  # idle: wait for a request
+                wait = getattr(self.decoder, "idle_wait", None)
+                seconds = wait() if wait is not None else None
+                try:
+                    first = self.waiting.get() if seconds is None else self.waiting.get(timeout=seconds)
+                except queue.Empty:
+                    # idle that long: the decoder's own low-priority work (Flash Next: TF_PIN_REWARM), admitted alone
+                    try:
+                        started = self.decoder.idle_work()
+                    except Exception as exc:         # noqa: BLE001  (optional work: the requests go on)
+                        print(f"[tensorfold] idle work failed ({type(exc).__name__}: {exc})", flush=True)
+                        started = False
+                    if not started:
+                        continue
+                else:
+                    if first is None:
+                        return                                                        # close()
             done = self._admit(first)
             try:
                 done += self.decoder.round()
