@@ -3,6 +3,24 @@
 Sparky's releases, newest first. Upstream TensorFold's own history, through the 0.6.5 release this fork is based on,
 follows below.
 
+## 0.7.0+sparky.1 (Sparky + SparkFold, release tag v0.7.0-sparky.1, 9 Dec 2026)
+
+Unified turnkey release merging **Sparky** (CUDA DGX Spark / Blackwell serving engine) and **SparkFold** (model-agnostic recurrent-depth looping adapters, zero-dispatch prefolded sidecars, runtime guards, C++20 primitives, and SM120/SM121 CUDA kernels) into a single one-command package while preserving 100% backwards compatibility with `tensorfold serve ...` and all `v0.6.5-sparky.1` receipts.
+
+### Added
+- **Unified Turnkey CLI (`sparky` and `sparkfold`, alongside `tensorfold`):**
+  - `sparky doctor` / `sparkfold doctor`: checks Python, PyTorch/CUDA, GPU model & compute capability (`sm_121` GB10 / `sm_120` RTX 5090), VRAM/unified memory, packages, build toolchain (`ninja`/`nvcc`/`g++`), and C++20 headers (`include/flash_loop/*.hpp`), recommending the matching `--preset`.
+  - `sparky serve <model> [--preset auto|gb10|gb10-262k|rtx5090|stock] [--dry-run]`: applies verified GB10 / RTX 5090 environment and CLI defaults without ever overwriting user-set env vars or CLI flags, and forwards all `tensorfold serve` options verbatim.
+  - Opt-in SparkFold serving flags on `sparky serve`: `--loop-adapter`, `--loop-passes`, `--think-guard`, `--think-budget`, `--cert-loop`, `--lpc-dir` wired cleanly via `tensorfold.sparkfold_bridge.register_tensorfold_hooks()`.
+  - `sparky prefold` & `sparky inspect`: one-command export and inspection for unfused adapters and zero-dispatch `flash_loop_prefold_v2` BF16 sidecars.
+  - `sparky quickstart`: zero-download CPU PyTorch end-to-end demo (`FlashLoopAdapter`, `PrefoldedSidecar`, `EngineLayerHooks`, `ThinkGuard`, `CERT-LOOP`).
+  - Transparent forwarding of `pull`, `models`, `info`, and `update` to `tensorfold`.
+- **Built-in SparkFold Library (`sparkfold`, `flash_loop`, `backends`, `kernels`, `include/flash_loop`, `training`):**
+  - Model-agnostic `ArchProfile`, `LoopConfig`, `FlashLoopAdapter` (exact `T=1` bit-identity), `prefold_export`, `ThinkGuard`, `CERT-LOOP`, `LPCPrefixStore` (`FLPC0001`/`FLPC0002`), unrotated FP8 KV (`kv_fp8`), adaptive suffix/DFlash drafting (`spec_draft`), and chunkwise WY gated delta scan (`wy_scan`).
+  - Zero-overhead `tensorfold.sparkfold_bridge` connecting `backends.sparkfold_hook.EngineLayerHooks` to TensorFold's Flash Next CUDA forward with exact `max_abs == 0.0` stock bypass when disabled.
+  - Standalone Blackwell SM120/SM121 CUDA kernels (`sm121_hc_loop_mix`, `sm121_batched_lora`, `sm121_exl3_prefill_ws`) with exact PyTorch CPU fallbacks and writable user-cache JIT build paths after `pip install`.
+  - Standalone C++20 header-only library (`include/flash_loop/think_guard.hpp`, `cert_loop.hpp`, `lpc_store.hpp`) installed as wheel data files.
+
 ## 0.6.5+sparky.1 (Sparky, release tag v0.6.5-sparky.1, 5 Dec 2026)
 
 Initial release of Sparky: a CUDA-only fork of TensorFold 0.6.5 tuned for 1× NVIDIA DGX Spark (GB10, 128 GB unified),

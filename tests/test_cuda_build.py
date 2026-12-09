@@ -223,6 +223,17 @@ def test_the_lock_named_is_the_one_torch_waits_on(tmp_path, monkeypatch):
     lock = tmp_path / "extensions" / "tf_lock_probe" / "lock"      # TORCH_EXTENSIONS_DIR/<name>/lock
     lock.parent.mkdir(parents=True)
     lock.write_text("")
+    # PyTorch <= 2.13 blocks on FileBaton (file existence); PyTorch >= 2.14 blocks on FileLock (flock).
+    # Holding an advisory flock on the created file exercises both cleanly.
+    lock_fd = None
+    try:
+        import fcntl
+        lock_fd = lock.open("r+")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:  # noqa: BLE001
+        if lock_fd is not None:
+            lock_fd.close()
+            lock_fd = None
     source = tmp_path / "tf_lock_probe.cpp"
     source.write_text("int tf_lock_probe() { return 0; }\n")
     said, ended = [], []
@@ -236,10 +247,19 @@ def test_the_lock_named_is_the_one_torch_waits_on(tmp_path, monkeypatch):
 
     thread = threading.Thread(target=start, daemon=True)
     thread.start()
-    thread.join(0.5)
-    assert thread.is_alive() and not ended           # torch is waiting on that file
-    assert len(said) == 1 and str(lock) in said[0]
-    lock.unlink()
+    try:
+        thread.join(0.5)
+        assert thread.is_alive() and not ended           # torch is waiting on that file
+        assert len(said) == 1 and str(lock) in said[0]
+    finally:
+        if lock_fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except Exception:  # noqa: BLE001
+                pass
+            lock_fd.close()
+        lock.unlink(missing_ok=True)
     thread.join(10)
     assert not thread.is_alive() and len(ended) == 1
 

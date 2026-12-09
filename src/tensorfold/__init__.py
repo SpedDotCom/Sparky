@@ -1,3 +1,3 @@
-"""Sparky (CUDA fork of TensorFold): fast, exact LLM decoding on NVIDIA GPUs behind an OpenAI-compatible endpoint."""
+"""Sparky (CUDA fork of TensorFold with built-in SparkFold): fast, exact LLM decoding on NVIDIA GPUs behind an OpenAI-compatible endpoint."""
 
-__version__ = "0.6.5+sparky.1"
+__version__ = "0.7.0+sparky.1"

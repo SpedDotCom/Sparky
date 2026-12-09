@@ -1,30 +1,128 @@
-# Sparky
+# Sparky + SparkFold
 
-Sparky is a CUDA-only fork of [TensorFold](https://github.com/ashhart/TensorFold) tuned for **1× NVIDIA
-DGX Spark (GB10, `sm_121`, 128 GB unified memory)**. It serves **Qwen3.8-Flash-Next** from
-full-quality **EXL3 4.05 bpw** checkpoints at `262K × 8` with `--vision`, bit-exact speculative decoding, and
-multi-stream CUDA graphs. The package and command keep TensorFold's names (`tensorfold serve ...`), so upstream's docs
-and OpenAI-compatible API apply.
+**One-command turnkey Blackwell CUDA LLM server + model-agnostic recurrent-depth looping toolkit (`0.7.0+sparky.1`, Apache-2.0).**
 
-**Why Sparky exists.** Upstream froze its Python engine at `0.6.5` and moved new work to a Zig engine
-([#286](https://github.com/ashhart/TensorFold/issues/286)). Sparky keeps the CUDA Python engine maintained and
-tuned for single-box DGX Spark EXL3 serving: it layers the GB10 optimizations below on top of `0.6.5` and drops the
-Apple Silicon / MLX / Metal parts.
+- **Sparky Engine:** CUDA-only fork of [TensorFold](https://github.com/ashhart/TensorFold) tuned for **1× NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory)** and **RTX 5090 (`sm_120`)**. Serves **Qwen3.8-Flash-Next** from full-quality **EXL3 4.05 bpw** checkpoints at `262K × 8` with `--vision`, bit-exact speculative decoding, and multi-stream CUDA graphs — with 100% backwards compatibility for `tensorfold serve ...`.
+- **SparkFold Toolkit (Built-In):** Model-agnostic recurrent-depth looping adapters (`FlashLoopAdapter`), zero-dispatch BF16 prefolded sidecars (`sparkfold prefold` / `inspect`), inverted `EngineLayerHooks` + HuggingFace hook (`hf_loop_hook`), `ThinkGuard` reasoning budget/repetition guard, `CERT-LOOP` fail-closed verifier, two-tier RAM+NVMe `LPC` prefix store, standalone Blackwell SM120/SM121 CUDA kernels (`kernels/`), and standalone C++20 header-only primitives (`include/flash_loop/*.hpp`).
 
-Credit to ashhart and the TensorFold contributors for the upstream engine, kernels, exactness contract, and test
-suite that Sparky builds on.
+## 30-Second Turnkey Quickstart
 
-## Quick Start (1× NVIDIA DGX Spark)
-
-Run inside NVIDIA's PyTorch container (CUDA 13, PyTorch, Triton and the extension compiler come from it):
+Run inside NVIDIA's PyTorch container (CUDA 13, PyTorch, Triton, and the extension compiler come from it — nothing in this package replaces them):
 
 ```bash
-python -m pip install "git+https://github.com/SpedDotCom/Sparky.git"
-# Optional: vision support
-python -m pip install "tensorfold[vision] @ git+https://github.com/SpedDotCom/Sparky.git"
+pip install "git+https://github.com/SpedDotCom/Sparky.git"
+sparky doctor
+sparky serve /path/to/Qwen3.8-Flash-Next-exl3-4.05bpw
 ```
 
-Recommended single-Spark launch (262K context, 8 concurrent seats, full 10/10 experts, vision enabled):
+Optional extras and zero-download verification:
+
+```bash
+# Optional: vision support (Qwen3.5/3.8 dense & Flash Next --vision)
+pip install "tensorfold[vision] @ git+https://github.com/SpedDotCom/Sparky.git"
+
+# Preview resolved GPU preset env vars and exact tensorfold serve command (no GPU needed)
+sparky serve /path/to/Qwen3.8-Flash-Next-exl3-4.05bpw --preset gb10 --dry-run
+
+# Zero-download CPU PyTorch end-to-end SparkFold demo (adapter, prefold, hooks, ThinkGuard, CERT-LOOP)
+sparky quickstart
+```
+
+Both `sparky` and `sparkfold` expose the unified turnkey CLI, and `tensorfold` remains available identically for every existing script and runbook.
+
+---
+
+## Turnkey CLI & GPU Presets (`sparky` / `sparkfold`)
+
+`sparky serve` auto-detects your GPU (`--preset auto`) and applies verified environment and serving defaults **without ever overwriting any environment variable or CLI flag you explicitly set**. Every `tensorfold serve` flag (`--host`, `--port`, `--vision`, `--parallel`, `--context`, `--decode-share`, `--kv-dtype`, `--temperature`, etc.) passes straight through, as do `pull`, `models`, `info`, and `update`.
+
+| Preset | Auto-selected on | Resolved defaults (never overwrites user env or flags) |
+| --- | --- | --- |
+| `--preset auto` | Default | Selects `gb10` on `sm_121` (DGX Spark GB10), `rtx5090` on `sm_120` (RTX 5090), else `stock` |
+| `--preset gb10` / `gb10-262k` | DGX Spark GB10 (`sm_121`, 128 GB unified) | Verified `v0.6.5-sparky.1` env (`TF_NGRAM_LOCK=27`, `TF_NGRAM_FIRST=1`, `TF_PIN_BASE=1`, `TF_PIN_REWARM=1`, `TF_WARM_STALE_DAYS=3`, `TF_SOLO_ROWS=65536`, `TF_KEEP=16`, `TF_FIRST_PASS=1024`, `TF_PASS_MIN=1024`, `TF_WARM_REPLAY=4`, `TF_JOINT_PRICE=1`, `TENSORFOLD_PREFILL_ROWS=4096`, `TF_EXL3_MOE_WINDOW=4096`, `TF_EXL3_HC_FP8=1`) + `--parallel 8 --decode-share 0.25 --context 262144` |
+| `--preset rtx5090` | RTX 5090 (`sm_120`, 32 GB discrete) | `TF_KEEP=16` + `--parallel 1 --context 65536` |
+| `--preset stock` | Any GPU | Unmodified TensorFold defaults (sets nothing) |
+
+### Key Commands
+
+```bash
+# Environment, GPU, package, toolchain, and C++20 header diagnostics
+sparky doctor
+
+# Serve on DGX Spark GB10 with --vision (equivalent to the full 14-env-var launch)
+sparky serve /path/to/Qwen3.8-Flash-Next-exl3-4.05bpw --preset gb10 --vision
+
+# Opt-in SparkFold runtime overlays (zero-overhead stock T=1 bypass when omitted)
+sparky serve /path/to/model \
+  --loop-adapter /path/to/sidecar_t2.safetensors --loop-passes 2 \
+  --think-guard --think-budget 8192 --cert-loop --lpc-dir /var/cache/lpc
+
+# Fold an unfused adapter checkpoint into a zero-dispatch BF16 kernel-layout sidecar
+sparkfold prefold adapter.safetensors -o sidecar_t2.safetensors --passes 2 --dtype bf16
+sparkfold inspect sidecar_t2.safetensors
+
+# Forwarded TensorFold model management commands
+sparky models
+sparky info /path/to/model
+sparky pull TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP
+sparky update --check
+```
+
+---
+
+## SparkFold Toolkit (Built-In)
+
+SparkFold ships inside the same wheel (`sparkfold`, `flash_loop`, `backends`, `kernels`, plus C++20 headers in `include/flash_loop/` and offline training scripts in `training/`). See [docs/SPARKFOLD.md](docs/SPARKFOLD.md) for mathematical formulations and subsystem contracts.
+
+- **Recurrent-Depth Loop Adapters (`flash_loop.adapter`, `flash_loop.config`):** Config-driven `ArchProfile` supporting standard single-stream transformers (`hc_count=1`) and multi-stream Hyper-Connection hybrid MoE models (`hc_count=4`), with exact `T=1` and step-0 bit-identity (`max_abs == 0.0`) and `R1` (`shared_prefix + think_only`) execution.
+- **Zero-Dispatch BF16 Prefolded Sidecars (`flash_loop.prefold_export`):** Folds pass embeddings, gates, and LoRA scaling into contiguous kernel-layout `flash_loop_prefold_v2` `.safetensors` sidecars (`sparkfold prefold` / `sparkfold inspect`) for zero-transpose, CUDA-graph-safe decode.
+- **Engine-Agnostic Runtime Hooks (`backends.sparkfold_hook`, `backends.hf_loop_hook`, `backends.qsa_draft_attn`, `tensorfold.sparkfold_bridge`):** Inverted `EngineLayerHooks` protocol decoupling loop execution from concrete inference engines, paired with a zero-overhead `tensorfold.sparkfold_bridge.register_tensorfold_hooks()` integration and a clean-room PyTorch/HuggingFace hook (`HFLoopRuntime`).
+- **Runtime Guards, Verification & Memory Primitives (`flash_loop` + `include/flash_loop/*.hpp`):**
+  - **ThinkGuard** (`flash_loop.guards` + `think_guard.hpp`): Delimiter-agnostic reasoning budget, grace-window boundary closing, progressive soft-landing bias, and repetition protection.
+  - **CERT-LOOP** (`flash_loop.cert_loop` + `cert_loop.hpp`): Fail-closed structural, tool-schema, and Python AST span verification with Anti-DoS escalation circuit breakers.
+  - **LPC Store** (`flash_loop.lpc_cache` + `lpc_store.hpp`): Wire-identical Python/C++20 two-tier RAM + 4 KiB-aligned NVMe persistent prefix cache (`FLPC0001`/`FLPC0002`).
+  - **Unrotated FP8-E4M3FN KV (`flash_loop.kv_fp8`)**, **Adaptive Suffix / DFlash Speculative Drafting (`flash_loop.spec_draft`)**, and **Chunkwise WY Gated Delta Scan (`flash_loop.wy_scan`)**.
+- **Blackwell SM120 / SM121 CUDA Kernels (`kernels/`):** Standalone `.cu` / `.cpp` extensions (`sm121_hc_loop_mix`, `sm121_batched_lora`, `sm121_exl3_prefill_ws`) with lazy JIT compilation (PDL strictly OFF, IEEE div/sqrt preserved) and exact PyTorch CPU fallbacks.
+- **Standalone C++20 Headers (`include/flash_loop/`):** Zero external JSON or CUDA dependencies — installed alongside the wheel into `<prefix>/include/flash_loop/` (discoverable via `sparkfold.find_cpp_headers_dir()`):
+
+```bash
+g++ -std=c++20 -fsyntax-only -Wall -Wextra -Iinclude \
+    -x c++-header include/flash_loop/think_guard.hpp \
+                  include/flash_loop/cert_loop.hpp \
+                  include/flash_loop/lpc_store.hpp
+```
+
+Minimal Python API example:
+
+```python
+import torch
+import sparkfold as sf
+
+arch = sf.ArchProfile.from_preset("generic")
+cfg = sf.LoopConfig.from_arch_profile(arch, core_start=2, core_end=6, num_passes=3)
+adapter = sf.FlashLoopAdapter(cfg).eval()
+
+# Fold into a zero-dispatch BF16 kernel-layout sidecar
+sidecar = sf.prefold_adapter(adapter, num_passes=3, dtype=torch.bfloat16)
+
+# Or wire directly into TensorFold's Flash Next CUDA engine (exact T=1 bypass when disabled)
+from tensorfold.sparkfold_bridge import register_tensorfold_hooks
+register_tensorfold_hooks()
+```
+
+---
+
+## Why Sparky Exists
+
+Upstream TensorFold froze its Python engine at `0.6.5` and moved new work to a Zig engine
+([#286](https://github.com/ashhart/TensorFold/issues/286)). Sparky keeps the CUDA Python engine maintained and
+tuned for single-box DGX Spark EXL3 serving: it layers the GB10 optimizations below plus the SparkFold toolkit on top
+of `0.6.5` and drops the Apple Silicon / MLX / Metal parts.
+
+Credit to **ashhart** and the **TensorFold contributors** for the upstream engine, kernels, exactness contract, and test
+suite that Sparky builds on.
+
+Manual `tensorfold serve` launch (100% backwards-compatible; identical to `sparky serve --preset gb10 --vision`):
 
 ```bash
 TF_NGRAM_LOCK=27 \
@@ -45,7 +143,8 @@ tensorfold serve /path/to/Qwen3.8-Flash-Next-exl3-4.05bpw \
 ```
 
 The API, flags and recipes are upstream's, less the Apple Silicon parts: see the [runbook](RUNBOOK.md), the
-[API reference](docs/api.md) and the [recipe book](docs/recipes/README.md).
+[API reference](docs/api.md), the [SparkFold architecture guide](docs/SPARKFOLD.md), and the
+[recipe book](docs/recipes/README.md).
 
 ## Receipts (1× DGX Spark GB10, 128 GB Unified)
 
@@ -121,7 +220,7 @@ How to read it:
 **Settings disclosure** (on top of the launch flags above): `TF_EXL3_HC_FP8=1`, a measured `TF_VERIFY_MS`/`TF_DRAFT_MS`
 table, and a trained MTP draft head (`TF_MTP_HEAD`). Two of these matter for reproducing the exact tables:
 - `TF_EXL3_HC_FP8=1` reads the hyper-connection faces from MXFP8 copies. It changes output bits (passed fast-KL against
-  the default); `drafted == serial` still holds with it on. Leave it unset for upstream's arithmetic.
+  the default); `drafted == serial` still holds with it on. Leave it unset (or `--preset stock`) for upstream's arithmetic.
 - The trained draft head is not shipped. Without `TF_MTP_HEAD`, the engine drafts with the checkpoint's own MTP head,
   which is exact too but accepts fewer drafts, so expect lower decode numbers than the tables above.
 
@@ -173,7 +272,8 @@ Every item is exact (replies equal serial decoding) unless marked. Knobs are env
   entry (`TF_FRESH_SLACK=<tokens>` opts into the slack rule).
 - **Metrics** from community pull requests: a TPOT histogram (juliankang4, `#367`) and how each request ended
   (cshintov, `#343`).
-- **HC faces from MXFP8 copies** (`TF_EXL3_HC_FP8=1`, off by default): changes output bits; see disclosure above.
+- **HC faces from MXFP8 copies** (`TF_EXL3_HC_FP8=1`, off by default in `tensorfold`, enabled by `--preset gb10`):
+  changes output bits; see disclosure above.
 
 Removed from upstream 0.6.5: the MLX backend and its lane engine, the Metal kernels, DFlash drafting on MLX, SSD
 expert streaming, the macOS launchd control plane, and the MLX-only families (DeepSeek-V4-Flash, Gemma 4, Ternary
@@ -185,7 +285,7 @@ Issues and receipts from other Sparks are welcome. There is no promise of respon
 
 ## Credits
 
-TensorFold is by ashhart and the TensorFold contributors ([upstream](https://github.com/ashhart/TensorFold),
+TensorFold is by **ashhart** and the **TensorFold contributors** ([upstream](https://github.com/ashhart/TensorFold),
 Apache-2.0). This fork keeps upstream's [LICENSE](LICENSE), [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md); NOTICE records that it is a modified version. Carried contributions and
 designs: philip-pentatonic (`#315`, `#445`), BHCC2025 (`#260`, `#332`), jschmied (`#283`, `#327`), juliankang4 (`#367`),
@@ -212,8 +312,8 @@ left them.
 | Qwen3.8 Flash Next (EXL3, experimental) | `turboderp/Qwen3.8-Flash-Next-exl3` (branch `3.05bpw_h5_ng5`; any codebook, a width per tensor) | CUDA | Included MTP head and context copies |
 | Qwen3.8 Flash Next (NVFP4) | `local-inference-lab/Qwen3.8-Flash-Next-NVFP4` (ModelOpt: NVFP4 experts, MXFP8 attention and DeltaNet); `RadixArk/Qwen3.8-Flash-Next-NVFP4` (bf16 besides the experts) | CUDA, one GPU | Included MTP head and context copies |
 
-`tensorfold models` lists families and checkpoints. `tensorfold info MODEL` checks configuration without
-fetching weights. `serve` downloads a missing checkpoint; `pull` downloads it ahead of time.
+`sparky models` (or `tensorfold models`) lists families and checkpoints. `sparky info MODEL` checks configuration
+without fetching weights. `serve` downloads a missing checkpoint; `pull` downloads it ahead of time.
 
 Flash Next reads MLX affine 4-bit/group-32 checkpoints, NVFP4 exports and EXL3 packs (any codebook, a width per
 tensor); without an MTP head pass `--no-drafts`. Qwen3.8-27B reads MLX affine 2- to 8-bit checkpoints in groups of
@@ -241,6 +341,9 @@ between different quantizations or different tensor-parallel rank counts.
 
 | Option | Meaning |
 | --- | --- |
+| `--preset auto\|gb10\|gb10-262k\|rtx5090\|stock` | `sparky serve` hardware preset (default `auto`; never overwrites explicit env vars or CLI flags) |
+| `--dry-run` | `sparky serve`: print resolved env vars and `tensorfold serve` command without starting the server |
+| `--loop-adapter`, `--loop-passes`, `--think-guard`, `--think-budget`, `--cert-loop`, `--lpc-dir` | `sparky serve`: opt-in SparkFold runtime overlays (zero-overhead stock `T=1` bypass when omitted) |
 | `--host`, `--port` | Listen address, default `127.0.0.1:8080` |
 | `--name` | Model ID advertised to clients |
 | `--vision` | Opt-in image input: dense Qwen, and Flash Next with `--parallel` 2 or more |
@@ -302,13 +405,14 @@ and start a supported Qwen3.5/3.8 dense checkpoint with `--vision`; Flash Next a
 ## NVIDIA GPUs
 
 Use NVIDIA's PyTorch container for CUDA, PyTorch, Triton and the extension compiler; the package has no
-`cuda` installation extra. Install TensorFold inside the container without replacing that toolchain.
+`cuda` installation extra. Install Sparky inside the container without replacing that toolchain.
 
 ```bash
 docker run -it --gpus all --ipc=host --network host nvcr.io/nvidia/pytorch:26.07-py3
 python -m pip install "git+https://github.com/SpedDotCom/Sparky.git"
-tensorfold pull TensorFold/Qwen3.8-27B-MLX-4bit z-lab/Qwen3.8-27B-DFlash2
-tensorfold serve TensorFold/Qwen3.8-27B-MLX-4bit --host 0.0.0.0
+sparky doctor
+sparky pull TensorFold/Qwen3.8-27B-MLX-4bit z-lab/Qwen3.8-27B-DFlash2
+sparky serve TensorFold/Qwen3.8-27B-MLX-4bit --host 0.0.0.0
 ```
 
 Qwen3.8-27B, Flash Next and Nemotron support one or two CUDA ranks; GLM requires two.
@@ -316,13 +420,23 @@ For two ranks, see the [CUDA runbook](RUNBOOK.md#nvidia-gpus). Each rank needs i
 optional drafter. Rank 0 serves HTTP. Unified GPU/host memory also holds runtime buffers and file-backed
 model data; the startup estimate is not a measured maximum capacity.
 
+## Running Tests
+
+```bash
+# Full CPU test suite (Sparky + SparkFold + turnkey CLI + C++20 header parity)
+CUDA_VISIBLE_DEVICES="" pytest -m "not gpu"
+
+# GPU kernel & CUDA graph tests on a Blackwell host
+pytest -m gpu
+```
+
 ## Updating
 
-This fork's `tensorfold update` checks the fork's releases on GitHub (`SpedDotCom/Sparky`), never upstream's, so it
-cannot replace this build with an upstream release. Sparky versions name the TensorFold release they are based
-on and a Sparky revision: e.g. package `0.6.5+sparky.1`, release tag `v0.6.5-sparky.1`, which update checks
-order after `0.6.5` and before a release on a later base. `--no-update-check` or `TENSORFOLD_NO_UPDATE_CHECK=1`
-disables startup checks. [CHANGELOG.md](CHANGELOG.md) lists every release of the fork, then upstream's history.
+This fork's `sparky update` / `tensorfold update` checks the fork's releases on GitHub (`SpedDotCom/Sparky`), never
+upstream's, so it cannot replace this build with an upstream release. Sparky versions name the base release and a Sparky
+revision: e.g. package `0.7.0+sparky.1`, release tag `v0.7.0-sparky.1`. `--no-update-check` or
+`TENSORFOLD_NO_UPDATE_CHECK=1` disables startup checks. [CHANGELOG.md](CHANGELOG.md) lists every release of the fork,
+then upstream's history.
 
 ## Development and license
 

@@ -27,8 +27,19 @@ def _tensor_units() -> bool:
         return False
 
 
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Prevent PyTorch OpenMP oversubscription (e.g. 40 threads on 20-core Grace CPU) during CPU tests."""
+    try:
+        import torch
+    except ImportError:
+        return
+    if not torch.cuda.is_available() and "OMP_NUM_THREADS" not in os.environ:
+        torch.set_num_threads(min(2, max(1, torch.get_num_threads())))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "torch: needs PyTorch (the CUDA backend's code); skipped where it isn't installed")
+    config.addinivalue_line("markers", "gpu: tests requiring a live CUDA GPU (skip on CPU with -m 'not gpu')")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
